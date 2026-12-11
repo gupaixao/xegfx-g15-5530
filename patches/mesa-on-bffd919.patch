@@ -1,0 +1,730 @@
+diff --git a/meson.build b/meson.build
+index ee207a9..e2fbf39 100644
+--- a/meson.build
++++ b/meson.build
+@@ -157,7 +157,8 @@ pre_args += '-DHAVE_OPENGL_ES_2=@0@'.format(with_gles2.to_int())
+ 
+ with_any_opengl = with_opengl or with_gles1 or with_gles2
+ 
+-system_has_kms_drm = ['openbsd', 'netbsd', 'freebsd', 'gnu/kfreebsd', 'dragonfly', 'linux', 'sunos', 'android', 'managarm'].contains(host_machine.system())
++# darwin: the NullMoth kexts provide DRM device nodes (/dev/dri/*), as drm-kmod does on FreeBSD
++system_has_kms_drm = ['openbsd', 'netbsd', 'freebsd', 'gnu/kfreebsd', 'dragonfly', 'linux', 'sunos', 'android', 'managarm', 'darwin'].contains(host_machine.system())
+ 
+ gallium_drivers = get_option('gallium-drivers')
+ if gallium_drivers.contains('auto')
+@@ -822,6 +823,11 @@ if dep_libdrm.found()
+     with_gallium_drisw_kms = true
+   endif
+ endif
++# AMD addrlib: its __APPLE__ branch includes addrExtDef.h, which only Apple's AMD driver team has; take the
++# branch every other platform uses.
++if host_machine.system() == 'darwin'
++  pre_args += '-DHAVE_TSERVER'
++endif
+ 
+ # Then get each libdrm module
+ foreach name, d : _libdrm_checks
+diff --git a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
+index 0234b4e..d38d934 100644
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -303,6 +303,9 @@ libvulkan_radeon = shared_library(
+   gnu_symbol_visibility : 'hidden',
+   name_prefix : host_machine.system() == 'windows' ? '' : [],
+   install : true,
++  # macOS: the generated entrypoint tables reference every Vulkan entrypoint weakly; Mach-O weak_import still
++  # wants a definition at link time, so undefined symbols must be allowed (as targets/lavapipe/meson.build does).
++  override_options : ['b_lundef=@0@'.format(host_machine.system() == 'darwin' ? 'false' : get_option('b_lundef').to_string())],
+ )
+ 
+ if with_symbols_check
+diff --git a/src/drm-shim/device.c b/src/drm-shim/device.c
+index 7df5900..1d45c5e 100644
+--- a/src/drm-shim/device.c
++++ b/src/drm-shim/device.c
+@@ -29,7 +29,9 @@
+ 
+ #include <c11/threads.h>
+ #include <errno.h>
++#ifdef __linux__
+ #include <linux/memfd.h>
++#endif
+ #include <stdbool.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -44,7 +46,24 @@
+ 
+ #define SHIM_MEM_SIZE (4ull * 1024 * 1024 * 1024)
+ 
+-#ifndef HAVE_MEMFD_CREATE
++#if defined(__APPLE__)
++#include <fcntl.h>
++#include <sys/stat.h>
++
++#define MFD_CLOEXEC 0
++
++/* macOS has no memfd: an unlinked POSIX shared-memory object is the same thing. */
++static inline int
++memfd_create(const char *name, unsigned int flags)
++{
++   char path[64];
++   snprintf(path, sizeof(path), "/drm-shim.%d", (int)getpid());
++   int fd = shm_open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
++   if (fd >= 0)
++      shm_unlink(path);
++   return fd;
++}
++#elif !defined(HAVE_MEMFD_CREATE)
+ #include <sys/syscall.h>
+ 
+ static inline int
+diff --git a/src/drm-shim/drm_shim.h b/src/drm-shim/drm_shim.h
+index b44138d..3063182 100644
+--- a/src/drm-shim/drm_shim.h
++++ b/src/drm-shim/drm_shim.h
+@@ -33,6 +33,17 @@
+ #define DRM_MAJOR 226
+ #endif
+ 
++#ifdef __APPLE__
++#include <sys/types.h>
++/* Darwin's off_t is 64-bit on every architecture. */
++typedef off_t off64_t;
++/* BSD ioctl encoding keeps the number in bits 0-7 and the group in bits 8-15, as Linux does. */
++#ifndef _IOC_NR
++#define _IOC_NR(cmd) ((cmd) & 0xff)
++#define _IOC_TYPE(cmd) (((cmd) >> 8) & 0xff)
++#endif
++#endif
++
+ typedef int (*ioctl_fn_t)(int fd, unsigned long request, void *arg);
+ 
+ struct shim_bo;
+diff --git a/src/drm-shim/meson.build b/src/drm-shim/meson.build
+index 4f0fe4e..8c87748 100644
+--- a/src/drm-shim/meson.build
++++ b/src/drm-shim/meson.build
+@@ -6,7 +6,7 @@ drm_shim = static_library(
+   'drm_shim',
+   [
+     'device.c',
+-    'drm_shim.c',
++    host_machine.system() == 'darwin' ? 'drm_shim_darwin.c' : 'drm_shim.c',
+   ],
+   include_directories: [inc_include, inc_src],
+   dependencies: [dep_libdrm, idep_mesautil, dep_dl],
+diff --git a/src/intel/common/intel_gem.h b/src/intel/common/intel_gem.h
+index 5a85ef1..7b0d88d 100644
+--- a/src/intel/common/intel_gem.h
++++ b/src/intel/common/intel_gem.h
+@@ -75,6 +75,13 @@ intel_48b_address(uint64_t v)
+ extern int intel_virtio_ioctl(int fd, unsigned long request, void *arg);
+ #endif
+ 
++#ifdef __APPLE__
++/* libdrm makes the dma-buf and sync_file descriptors an XeGfx kext cannot (xf86drm_xegfx.c) */
++extern int drmIoctl(int fd, unsigned long request, void *arg);
++/* open(2) with a read-only fallback for sandboxes without device writes (WindowServer); ioctls then go via IOKit */
++extern int drmXeGfxOpen(const char *path, int flags);
++#endif
++
+ /**
+  * Call ioctl, restarting if it is interrupted
+  */
+@@ -86,6 +93,8 @@ intel_ioctl(int fd, unsigned long request, void *arg)
+     do {
+ #ifdef HAVE_INTEL_VIRTIO
+       ret = intel_virtio_ioctl(fd, request, arg);
++#elif defined(__APPLE__)
++      ret = drmIoctl(fd, request, arg);
+ #else
+       ret = ioctl(fd, request, arg);
+ #endif
+diff --git a/src/intel/meson.build b/src/intel/meson.build
+index e504a82..88a1b32 100644
+--- a/src/intel/meson.build
++++ b/src/intel/meson.build
+@@ -39,6 +39,17 @@ if with_intel_tools
+   subdir('tools')
+   subdir('executor')
+ endif
++# The Intel tools need glibc; the noop drm-shim (a fake i915 kernel driver) does not.
++if with_tools.contains('drm-shim') and not with_intel_tools
++  libintel_stub_gpu = shared_library(
++    'intel_noop_drm_shim',
++    [files('tools/intel_noop_drm_shim.c'), intel_dev_serialize_src],
++    include_directories: [inc_include, inc_src, inc_intel],
++    dependencies: [dep_libdrm, dep_drm_shim, idep_mesautil, idep_libintel_common, idep_intel_dev, idep_parson],
++    gnu_symbol_visibility : 'hidden',
++    install : true,
++  )
++endif
+ if get_option('vulkan-layers').contains('intel-nullhw')
+   subdir('nullhw-layer')
+ endif
+diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
+index ade4a8c..78f4951 100644
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -31,6 +31,8 @@
+ #include "anv_slab_bo.h"
+ 
+ #include "common/intel_aux_map.h"
++#include "common/intel_gem.h"
++#include "drm-uapi/i915_drm.h"
+ #include "util/anon_file.h"
+ #include "util/futex.h"
+ #include "util/os_mman.h"
+@@ -1523,13 +1525,17 @@ anv_bo_cache_init(struct anv_bo_cache *cache, struct anv_device *device)
+ {
+    util_sparse_array_init(&cache->bo_map, sizeof(struct anv_bo), 1024);
+    simple_mtx_init(&cache->mutex, mtx_plain);
++   list_inithead(&cache->zombies);
+ 
+    return VK_SUCCESS;
+ }
+ 
++static void anv_bo_reap_zombies(struct anv_device *device, bool all);
++
+ void
+-anv_bo_cache_finish(struct anv_bo_cache *cache)
++anv_bo_cache_finish(struct anv_device *device, struct anv_bo_cache *cache)
+ {
++   anv_bo_reap_zombies(device, true /* all */);
+    util_sparse_array_finish(&cache->bo_map);
+    simple_mtx_destroy(&cache->mutex);
+ }
+@@ -1554,8 +1560,22 @@ anv_bo_vma_free(struct anv_device *device, struct anv_bo *bo)
+    bo->vma_heap = NULL;
+ }
+ 
++struct anv_bo_zombie {
++   struct list_head link;
++   struct anv_bo bo;
++};
++
++static bool
++anv_bo_busy(struct anv_device *device, const struct anv_bo *bo)
++{
++   struct drm_i915_gem_busy busy = { .handle = bo->gem_handle };
++
++   return intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_BUSY, &busy) == 0 &&
++          busy.busy != 0;
++}
++
+ static void
+-anv_bo_finish(struct anv_device *device, struct anv_bo *bo)
++anv_bo_destroy_now(struct anv_device *device, struct anv_bo *bo)
+ {
+    /* Not releasing vma in case unbind fails */
+    if (device->kmd_backend->vm_unbind_bo(device, bo) == VK_SUCCESS)
+@@ -1564,6 +1584,61 @@ anv_bo_finish(struct anv_device *device, struct anv_bo *bo)
+    anv_bo_unmap_close(device, bo);
+ }
+ 
++static void
++anv_bo_reap_zombies(struct anv_device *device, bool all)
++{
++   list_for_each_entry_safe(struct anv_bo_zombie, z,
++                            &device->bo_cache.zombies, link) {
++      /* The ones after a busy BO were released later: likely busy too. */
++      if (!all && anv_bo_busy(device, &z->bo))
++         break;
++
++      list_del(&z->link);
++      anv_bo_destroy_now(device, &z->bo);
++      vk_free(&device->vk.alloc, z);
++   }
++}
++
++/* With i915 the driver picks the GPU address (softpin) and every submission
++ * lists the BOs, so a BO just released is usually still busy for the kernel.
++ * Handing its address to a new BO makes the next execbuf wait for the GPU
++ * before it can unbind the old one. As iris does, keep the BO and its address
++ * until it is idle.
++ */
++static void
++anv_bo_finish(struct anv_device *device, struct anv_bo *bo)
++{
++   if (device->info->kmd_type != INTEL_KMD_TYPE_I915) {
++      anv_bo_destroy_now(device, bo);
++      return;
++   }
++
++   anv_bo_reap_zombies(device, false /* all */);
++
++   /* A dma-buf imported again would give back this same handle: close it. */
++   const bool shareable =
++      !bo->from_host_ptr &&
++      (bo->alloc_flags & (ANV_BO_ALLOC_EXTERNAL | ANV_BO_ALLOC_IMPORTED));
++
++   struct anv_bo_zombie *z = NULL;
++   if (!shareable && anv_bo_busy(device, bo)) {
++      z = vk_alloc(&device->vk.alloc, sizeof(*z), 8,
++                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   }
++   if (z == NULL) {
++      anv_bo_destroy_now(device, bo);
++      return;
++   }
++
++   z->bo = *bo;
++   /* The CPU mapping goes now: only the GPU side has to wait. */
++   if (z->bo.map && !z->bo.from_host_ptr)
++      anv_device_unmap_bo(device, &z->bo, z->bo.map, z->bo.size,
++                          false /* replace */);
++   z->bo.map = NULL;
++   list_addtail(&z->link, &device->bo_cache.zombies);
++}
++
+ /* Return the minimum bo alignment requirement, not taking into consideration
+  * KMD bind requirements.
+  */
+@@ -1872,6 +1947,10 @@ anv_device_map_bo(struct anv_device *device,
+    return VK_SUCCESS;
+ }
+ 
++#ifdef __APPLE__
++extern int drmNmxMunmap(void *addr, size_t length);
++#endif
++
+ VkResult
+ anv_device_unmap_bo(struct anv_device *device,
+                     struct anv_bo *bo,
+@@ -1893,6 +1972,10 @@ anv_device_unmap_bo(struct anv_device *device,
+       assert(((uintptr_t)map & (page_size - 1)) == 0);
+    }
+ 
++#ifdef __APPLE__
++   /* the kernel made this mapping through the node's ioctl; let it take it down before anything goes over it */
++   drmNmxMunmap(map, map_size);
++#endif
+    if (replace) {
+       map = mmap(map, map_size, PROT_NONE,
+                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+@@ -1902,7 +1985,9 @@ anv_device_unmap_bo(struct anv_device *device,
+       }
+    } else {
+       VG(VALGRIND_FREELIKE_BLOCK(map, 0));
++#ifndef __APPLE__
+       munmap(map, map_size);
++#endif
+    }
+    return VK_SUCCESS;
+ }
+diff --git a/src/intel/vulkan/anv_device.c b/src/intel/vulkan/anv_device.c
+index 0addc9c..34bab22 100644
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -929,7 +929,11 @@ VkResult anv_CreateDevice(
+    device->kmd_backend = anv_kmd_backend_get(device->info->kmd_type);
+ 
+    /* XXX(chadv): Can we dup() physicalDevice->fd here? */
++#ifdef __APPLE__
++   device->fd = drmXeGfxOpen(physical_device->path, O_RDWR | O_CLOEXEC);
++#else
+    device->fd = open(physical_device->path, O_RDWR | O_CLOEXEC);
++#endif
+    if (device->fd == -1) {
+       result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+       goto fail_device;
+@@ -1451,7 +1455,7 @@ VkResult anv_CreateDevice(
+    anv_bo_pool_finish(&device->batch_bo_pool);
+    anv_slab_bo_deinit(device);
+  fail_cache:
+-   anv_bo_cache_finish(&device->bo_cache);
++   anv_bo_cache_finish(device, &device->bo_cache);
+  fail_null_vma_init:
+    anv_device_bind_null_va(device,
+                            &device->physical->va.null_initialized_heap,
+@@ -1596,7 +1600,7 @@ void anv_DestroyDevice(
+    anv_bo_pool_finish(&device->batch_bo_pool);
+ 
+    anv_slab_bo_deinit(device);
+-   anv_bo_cache_finish(&device->bo_cache);
++   anv_bo_cache_finish(device, &device->bo_cache);
+ 
+    anv_device_finish_vma_heaps(device);
+ 
+@@ -2572,6 +2576,14 @@ anv_device_get_pat_entry(struct anv_device *device,
+    if (alloc_flags & ANV_BO_ALLOC_IMPORTED)
+       return &device->info->pat.cached_coherent;
+ 
++#ifdef __APPLE__
++   /* XeGfx maps BOs into processes through IOKit, and XNU keeps ordinary RAM write-back whatever cache mode the
++    * mapping asks for: a write-combining BO is then cached by the CPU while the GPU writes around it, and dirty
++    * lines land on top of GPU results (XeGfx N-238, vkcoh: 20-33% of 64-byte lines lost). The snooping write-back
++    * entry keeps every host-visible BO coherent instead. Nothing scans out from ANV memory on macOS yet. */
++   if (!anv_physical_device_has_vram(device->physical))
++      return &device->info->pat.cached_coherent;
++#endif
+    if (alloc_flags & (ANV_BO_ALLOC_EXTERNAL | ANV_BO_ALLOC_SCANOUT))
+       return &device->info->pat.scanout;
+ 
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+index bc23769..e5679e0 100644
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -3014,7 +3014,11 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+    int master_fd = -1;
+    int ret;
+ 
++#ifdef __APPLE__
++   fd = drmXeGfxOpen(path, O_RDWR | O_CLOEXEC);
++#else
+    fd = open(path, O_RDWR | O_CLOEXEC);
++#endif
+    if (fd < 0) {
+       if (errno == ENOMEM) {
+          return vk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+index fc28d40..ef78fad 100644
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -949,11 +949,17 @@ uint32_t anv_scratch_pool_get_surf(struct anv_device *device,
+ struct anv_bo_cache {
+    struct util_sparse_array bo_map;
+    simple_mtx_t mutex;
++   /* i915 only: released BOs that a submission in flight still lists, oldest
++    * first. Their GEM handle and address are kept until they are idle.
++    * Protected by mutex.
++    */
++   struct list_head zombies;
+ };
+ 
+ VkResult anv_bo_cache_init(struct anv_bo_cache *cache,
+                            struct anv_device *device);
+-void anv_bo_cache_finish(struct anv_bo_cache *cache);
++void anv_bo_cache_finish(struct anv_device *device,
++                         struct anv_bo_cache *cache);
+ 
+ /* Relocations */
+ struct anv_reloc_list {
+diff --git a/src/intel/vulkan/i915/anv_kmd_backend.c b/src/intel/vulkan/i915/anv_kmd_backend.c
+index d7e4e38..837922c 100644
+--- a/src/intel/vulkan/i915/anv_kmd_backend.c
++++ b/src/intel/vulkan/i915/anv_kmd_backend.c
+@@ -158,6 +158,10 @@ i915_gem_close(struct anv_device *device, struct anv_bo *bo)
+    intel_ioctl(device->fd, DRM_IOCTL_GEM_CLOSE, &close);
+ }
+ 
++#ifdef __APPLE__
++extern void *drmNmxMmap(size_t length, int prot, int flags, int fd, off_t offset);
++#endif
++
+ static void *
+ i915_gem_mmap_offset(struct anv_device *device, struct anv_bo *bo,
+                      uint64_t offset, uint64_t size, uint32_t flags,
+@@ -185,6 +189,17 @@ i915_gem_mmap_offset(struct anv_device *device, struct anv_bo *bo,
+     */
+    void *ptr;
+ 
++#ifdef __APPLE__
++   /* mapped through the node's ioctl (libdrm drmNmxMmap): exactly the range asked for, since part of a kernel-made
++    * mapping cannot be unmapped; placed mappings are not supported */
++   if (placed_addr != NULL)
++      return MAP_FAILED;
++   ptr = drmNmxMmap(align64(size, 4096), PROT_READ | PROT_WRITE, MAP_SHARED, device->fd, gem_mmap.offset + offset);
++   if (ptr == MAP_FAILED)   /* a node that maps with mmap(2), such as drm-shim */
++      ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, device->fd, gem_mmap.offset + offset);
++   return ptr;
++#endif
++
+    if (device->physical->info.is_virtio)
+       ptr = intel_virtio_bo_mmap(device->fd, bo->gem_handle,
+                                  offset + size, placed_addr);
+diff --git a/src/util/anon_file.c b/src/util/anon_file.c
+index 0cb6cfa..b258cb6 100644
+--- a/src/util/anon_file.c
++++ b/src/util/anon_file.c
+@@ -114,7 +114,12 @@ get_or_create_user_temp_dir(void) {
+     const char* env;
+     char* buf;
+     struct stat st;
++#ifdef __APPLE__
++    /* WindowServer runs with real uid 0 and effective uid 88; the directory it can own is the effective one's */
++    int uid = geteuid();
++#else
+     int uid = getuid();
++#endif
+     int n;
+ 
+     env = os_get_option("XDG_RUNTIME_DIR");
+@@ -125,7 +130,7 @@ get_or_create_user_temp_dir(void) {
+         return buf;
+     }
+ 
+-    n = asprintf(&buf, "/tmp/xdg-runtime-mesa-%ld", (long)getuid());
++    n = asprintf(&buf, "/tmp/xdg-runtime-mesa-%ld", (long)uid);
+     if (n < 0)
+        return NULL;
+     mesa_logd("%s: XDG_RUNTIME_DIR not set; falling back to temp dir %s",
+@@ -203,6 +208,21 @@ os_create_anonymous_file(int64_t size, const char *debug_name)
+    fd = shm_mkstemp(template);
+    if (fd != -1)
+       shm_unlink(template);
++#elif defined(__APPLE__)
++   /* the per-user temp dir, not /tmp/xdg-runtime-mesa-<uid>: processes of several users (and set-uid ones) share
++    * /tmp, and a directory one of them made refuses the others (XeGfx N-238); shm_open objects can be sized once
++    * only, and ANV grows its state table with ftruncate, so this stays a real, already unlinked file */
++   {
++      char dir[PATH_MAX - 32];
++      size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, dir, sizeof(dir));
++      char *name = NULL;
++
++      if (n > 0 && n < sizeof(dir) &&
++          asprintf(&name, "%smesa-shared-%s-XXXXXX", dir, debug_name ? debug_name : "anon") > 0 && name) {
++         fd = create_tmpfile_cloexec(name);
++         free(name);
++      }
++   }
+ #endif
+ 
+     /*
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 66a3f5b..032f75c 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -96,6 +96,9 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#if DETECT_OS_APPLE
++#include <limits.h>
++#endif
+ #include "utime.h"
+ 
+ #include "util/blob.h"
+@@ -879,6 +882,7 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+  *
+  *   $MESA_SHADER_CACHE_DIR/mesa_shader_cache*
+  *   $XDG_CACHE_HOME/mesa_shader_cache*
++ *   confstr(_CS_DARWIN_USER_CACHE_DIR)/mesa_shader_cache* (macOS)
+  *   $HOME/.cache/mesa_shader_cache*
+  *   <pwd.pw_dir>/.cache/mesa_shader_cache*
+  *
+@@ -937,6 +941,24 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+       }
+    }
+ 
++#if DETECT_OS_APPLE
++   /* macOS keeps per-user caches in the directory confstr() names, where
++    * Metal keeps its own shader cache. Inside an App Sandbox it is the app's
++    * container, writable where $HOME is not.
++    */
++   if (!path) {
++      char darwin_cache[PATH_MAX];
++      size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, darwin_cache,
++                         sizeof(darwin_cache));
++
++      if (n > 0 && n <= sizeof(darwin_cache)) {
++         /* NULL when it cannot be created: $HOME is tried next, as before. */
++         path = concatenate_and_mkdir(mem_ctx, darwin_cache, cache_dir_name,
++                                      mkdir);
++      }
++   }
++#endif
++
+    if (!path) {
+       const char *home = os_get_option("HOME");
+ 
+@@ -1003,8 +1025,20 @@ bool
+ disk_cache_enabled()
+ {
+    /* If running as a users other than the real user disable cache */
+-   if (!__normal_user())
++   if (!__normal_user()) {
++#if DETECT_OS_APPLE
++      /* launchd starts daemons such as WindowServer and loginwindow as root
++       * and they drop to a role user, so euid != uid is their normal state.
++       * The check guards against an unprivileged caller steering a setuid
++       * program through its environment; with root as the real user there
++       * is no such caller.
++       */
++      if (getuid() != 0)
++         return false;
++#else
+       return false;
++#endif
++   }
+ 
+    /* At user request, disable shader cache entirely.
+     * Disk cache is not enabled by default for android, for most
+diff --git a/src/util/futex.c b/src/util/futex.c
+index df3e949..44585aa 100644
+--- a/src/util/futex.c
++++ b/src/util/futex.c
+@@ -114,6 +114,37 @@ int futex_wait(uint32_t *addr, int32_t value, const struct timespec *timeout)
+    return futex(addr, FUTEX_WAIT, value, &tsrel, NULL);
+ }
+ 
++#elif defined(__APPLE__)
++
++/* macOS 14.4+: os_sync_wait_on_address / os_sync_wake_by_address are the futex primitives (wait while the 32-bit
++ * value at addr equals value; wake one or all waiters on addr). The timeout, as on Linux and OpenBSD here, is an
++ * absolute CLOCK_MONOTONIC time; the wait takes a relative one. */
++#include <os/os_sync_wait_on_address.h>
++#include <errno.h>
++#include <limits.h>
++#include <time.h>
++
++int futex_wake(uint32_t *addr, int32_t count)
++{
++   int r = count == 1 ? os_sync_wake_by_address_any(addr, sizeof(*addr), OS_SYNC_WAKE_BY_ADDRESS_NONE)
++                      : os_sync_wake_by_address_all(addr, sizeof(*addr), OS_SYNC_WAKE_BY_ADDRESS_NONE);
++   /* ENOENT = nobody was waiting, which is not an error for a futex wake */
++   return (r < 0 && errno == ENOENT) ? 0 : r;
++}
++
++int futex_wait(uint32_t *addr, int32_t value, const struct timespec *timeout)
++{
++   if (timeout == NULL)
++      return os_sync_wait_on_address(addr, (uint32_t)value, sizeof(*addr), OS_SYNC_WAIT_ON_ADDRESS_NONE);
++
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   int64_t ns = (int64_t)(timeout->tv_sec - now.tv_sec) * 1000000000ll + (timeout->tv_nsec - now.tv_nsec);
++   if (ns <= 0) { errno = ETIMEDOUT; return -1; }
++   return os_sync_wait_on_address_with_timeout(addr, (uint32_t)value, sizeof(*addr), OS_SYNC_WAIT_ON_ADDRESS_NONE,
++                                                OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)ns);
++}
++
+ #elif defined(_WIN32) && !defined(WINDOWS_NO_FUTEX)
+ 
+ #include <windows.h>
+diff --git a/src/util/futex.h b/src/util/futex.h
+index b7ce088..fa074aa 100644
+--- a/src/util/futex.h
++++ b/src/util/futex.h
+@@ -33,6 +33,8 @@
+ #define UTIL_FUTEX_SUPPORTED 1
+ #elif defined(__OpenBSD__)
+ #define UTIL_FUTEX_SUPPORTED 1
++#elif defined(__APPLE__)
++#define UTIL_FUTEX_SUPPORTED 1   /* os_sync_wait_on_address, macOS 14.4+ */
+ #elif defined(_WIN32) && !defined(WINDOWS_NO_FUTEX)
+ #define UTIL_FUTEX_SUPPORTED 1
+ #else
+diff --git a/src/vulkan/runtime/vk_image.c b/src/vulkan/runtime/vk_image.c
+index 1813634..8a35cda 100644
+--- a/src/vulkan/runtime/vk_image.c
++++ b/src/vulkan/runtime/vk_image.c
+@@ -23,7 +23,7 @@
+ 
+ #include "vk_image.h"
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+ #include <drm-uapi/drm_fourcc.h>
+ #endif
+ 
+@@ -111,7 +111,7 @@ vk_image_init(struct vk_device *device,
+       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+    image->wsi_legacy_scanout = wsi_info && wsi_info->scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+    image->drm_format_mod = ((1ULL << 56) - 1) /* DRM_FORMAT_MOD_INVALID */;
+ #endif
+ 
+@@ -191,7 +191,7 @@ vk_image_destroy(struct vk_device *device,
+    vk_object_free(device, alloc, image);
+ }
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vk_common_GetImageDrmFormatModifierPropertiesEXT(UNUSED VkDevice device,
+                                                  VkImage _image,
+diff --git a/src/vulkan/runtime/vk_image.h b/src/vulkan/runtime/vk_image.h
+index f560519..90fed58 100644
+--- a/src/vulkan/runtime/vk_image.h
++++ b/src/vulkan/runtime/vk_image.h
+@@ -77,7 +77,7 @@ struct vk_image {
+    /* wsi_image_create_info::scanout */
+    bool wsi_legacy_scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+    /* VK_EXT_drm_format_modifier
+     *
+     * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
+diff --git a/src/vulkan/util/vk_dispatch_table_gen.py b/src/vulkan/util/vk_dispatch_table_gen.py
+index c2776d2..cf110e3 100644
+--- a/src/vulkan/util/vk_dispatch_table_gen.py
++++ b/src/vulkan/util/vk_dispatch_table_gen.py
+@@ -595,6 +595,18 @@ static bool vk_function_is_stub(PFN_vkVoidFunction func)
+ {
+    return (func == vk_entrypoint_stub) || (get_function_target(func) == get_function_target(vk_entrypoint_stub));
+ }
++#elif defined(__APPLE__)
++/* The hidden weak fallbacks emitted by vk_entrypoints_gen.py for entrypoints
++ * nobody implements all live in this section of the image.
++ */
++extern const char vk_entrypoint_stubs_start[] __asm("section$start$__TEXT$__vk_epstub");
++extern const char vk_entrypoint_stubs_end[] __asm("section$end$__TEXT$__vk_epstub");
++
++static bool vk_function_is_stub(PFN_vkVoidFunction func)
++{
++   const char *address = (const char *)func;
++   return address >= vk_entrypoint_stubs_start && address < vk_entrypoint_stubs_end;
++}
+ #endif
+ 
+ <%def name="dispatch_table_from_entrypoints(type)">
+@@ -612,6 +624,8 @@ void vk_${type}_dispatch_table_from_entrypoints(
+ #ifdef _MSC_VER
+             assert(entry[i] != NULL);
+             if (vk_function_is_stub(entry[i]))
++#elif defined(__APPLE__)
++            if (entry[i] == NULL || vk_function_is_stub(entry[i]))
+ #else
+             if (entry[i] == NULL)
+ #endif
+@@ -626,6 +640,8 @@ void vk_${type}_dispatch_table_from_entrypoints(
+ #ifdef _MSC_VER
+             assert(entry[i] != NULL);
+             if (disp[disp_index] == NULL && !vk_function_is_stub(entry[i]))
++#elif defined(__APPLE__)
++            if (disp[disp_index] == NULL && entry[i] != NULL && !vk_function_is_stub(entry[i]))
+ #else
+             if (disp[disp_index] == NULL)
+ #endif
+diff --git a/src/vulkan/util/vk_entrypoints_gen.py b/src/vulkan/util/vk_entrypoints_gen.py
+index 9dbe00e..ae5376a 100644
+--- a/src/vulkan/util/vk_entrypoints_gen.py
++++ b/src/vulkan/util/vk_entrypoints_gen.py
+@@ -158,10 +158,23 @@ TEMPLATE_C = Template(COPYRIGHT + """
+ #define VK_ENTRY_USE_WEAK 1
+ #include "${header}"
+ 
++#ifdef __APPLE__
++#define VK_ENTRY_STUB_ATTRS __attribute__ ((weak, visibility("hidden"), \
++   section("__TEXT,__vk_epstub,regular,pure_instructions")))
++#endif
++
+ /* Weak aliases for all potential implementations. These will resolve to
+  * NULL if they're not defined, which lets the resolve_entrypoint() function
+  * either pick the correct entry point.
+  *
++ * Mach-O has no static resolution of an undefined weak reference to NULL:
++ * ld64 either refuses it or, with -undefined dynamic_lookup, turns each one
++ * into a flat-namespace bind that dyld searches across every image of the
++ * process at load time. So on Apple, as /alternatename does on MSVC, every
++ * entrypoint gets a hidden weak definition here; a regular definition from
++ * the driver wins at static link time. The fallbacks live in their own
++ * section, which is how vk_function_is_stub() tells them apart.
++ *
+  * MSVC uses different decorated names for 32-bit versus 64-bit. Declare
+  * all argument sizes for 32-bit because computing the actual size would be
+  * difficult.
+@@ -186,6 +199,9 @@ TEMPLATE_C = Template(COPYRIGHT + """
+ #endif
+ #endif
+ #else
++#ifdef __APPLE__
++    VKAPI_ATTR VK_ENTRY_STUB_ATTRS ${e.return_type} VKAPI_CALL ${p}_${e.name}(${e.decl_params()}) { __builtin_trap(); }
++#endif
+     % if entrypoints == device_entrypoints:
+       % for v in tmpl_variants:
+     extern template
