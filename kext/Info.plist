@@ -18,6 +18,19 @@
 	<string>0.0.48</string>
 	<key>IOKitPersonalities</key>
 	<dict>
+		<key>XeGfxBoot</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.watchthelight.XeGfx</string>
+			<key>IOClass</key>
+			<string>XeGfxBoot</string>
+			<key>IOMatchCategory</key>
+			<string>XeGfxBoot</string>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+			<key>IOPCIPrimaryMatch</key>
+			<string>0xa78b8086</string>
+		</dict>
 		<key>XeGfxResident</key>
 		<dict>
 			<key>CFBundleIdentifier</key>

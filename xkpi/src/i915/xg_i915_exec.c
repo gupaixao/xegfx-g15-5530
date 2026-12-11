@@ -199,6 +199,8 @@ xg_i915_store(struct xg_i915_store *sd, int timeout_ms)
  * is free for the next pin: once WindowServer composites into it (X6), a context or ring placed there means our
  * frame copy writes over GPU state (N-251, N-255 froze about a minute in). Reserve it, PTEs left as they are.
  */
+extern struct drm_mm_node xg_bootfb_node;
+
 int
 xg_i915_reserve_bootfb(unsigned long long offset, unsigned long long size)
 {
@@ -215,8 +217,58 @@ xg_i915_reserve_bootfb(unsigned long long offset, unsigned long long size)
 	ggtt = to_gt(i915)->ggtt;
 	offset = round_down(offset, I915_GTT_PAGE_SIZE);
 	size = round_up(size, I915_GTT_PAGE_SIZE);
+	/* init_ggtt normally holds it already (xg_ggtt_keep_bootfb) */
+	if (drm_mm_node_allocated(&xg_bootfb_node) && xg_bootfb_node.start == offset && xg_bootfb_node.size >= size)
+		return (0);
 	mutex_lock(&ggtt->vm.mutex);
 	err = i915_gem_gtt_reserve(&ggtt->vm, NULL, &node, size, offset, I915_COLOR_UNEVICTABLE, PIN_NOEVICT);
 	mutex_unlock(&ggtt->vm.mutex);
+	return (err);
+}
+
+/*
+ * g15: what Linux shows in /sys/class/drm/card0/gt/gt0/{act,cur,min,max,boost,RP0,RP1,RPn}_freq_mhz, and the three
+ * it lets root write, through the same intel_rps calls as intel_gt_sysfs_pm.c. With GuC SLPC these go to SLPC.
+ */
+#include "gt/intel_rps.h"
+#include "gt/uc/intel_guc_slpc.h"
+
+int
+xg_i915_freq(char *buf, unsigned long len)
+{
+	struct drm_i915_private *i915;
+	struct pci_dev *pdev;
+	struct intel_rps *rps;
+
+	if ((i915 = xg_i915_find(&pdev)) == NULL)
+		return (snprintf(buf, len, "no i915"), -ENODEV);
+	rps = &to_gt(i915)->rps;
+	snprintf(buf, len, "act %u cur %u min %u max %u boost %u RP0 %u RP1 %u RPn %u slpc %d waiters %d",
+	    intel_rps_read_actual_frequency(rps), intel_rps_get_requested_frequency(rps),
+	    intel_rps_get_min_frequency(rps), intel_rps_get_max_frequency(rps), intel_rps_get_boost_frequency(rps),
+	    intel_rps_get_rp0_frequency(rps), intel_rps_get_rp1_frequency(rps), intel_rps_get_rpn_frequency(rps),
+	    intel_uc_uses_guc_slpc(&to_gt(i915)->uc) ? 1 : 0,
+	    intel_uc_uses_guc_slpc(&to_gt(i915)->uc) ? atomic_read(&to_gt(i915)->uc.guc.slpc.num_waiters) :
+	    atomic_read(&rps->num_waiters));
+	pci_dev_put(pdev);
+	return (0);
+}
+
+/* which: 0 min, 1 max, 2 boost (MHz), as writing min_freq_mhz, max_freq_mhz, boost_freq_mhz */
+int
+xg_i915_set_freq(int which, unsigned int mhz)
+{
+	struct drm_i915_private *i915;
+	struct pci_dev *pdev;
+	struct intel_rps *rps;
+	int err;
+
+	if ((i915 = xg_i915_find(&pdev)) == NULL)
+		return (-ENODEV);
+	rps = &to_gt(i915)->rps;
+	err = which == 0 ? intel_rps_set_min_frequency(rps, mhz) : which == 1 ? intel_rps_set_max_frequency(rps, mhz) :
+	    intel_rps_set_boost_frequency(rps, mhz);
+	pci_dev_put(pdev);
+	printf("xegfx: %s_freq_mhz = %u -> %d\n", which == 0 ? "min" : which == 1 ? "max" : "boost", mhz, err);
 	return (err);
 }

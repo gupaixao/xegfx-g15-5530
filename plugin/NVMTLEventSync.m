@@ -49,15 +49,26 @@ static id nvmtl_surface_writer_key(NVMTLTexture *t) {
     return @(((unsigned long long)IOSurfaceGetID(t->_surf) << 8) | ((unsigned long long)t->_plane & 0xff));
 }
 // </wtl>
+// <wtl>
+// The map has its own lock. Under the command-buffer class lock the compositor's thread waited here, at every render
+// encoder, for the kernel submit that the submit-ahead pass runs with that lock held (40% of its samples while
+// scrolling, 19 frames a second on a 120 Hz panel). Order: class lock, then this one, never the reverse, so nothing
+// that can reach a dealloc runs under it: weak loads go to __autoreleasing locals, released after the unlock.
+static NSObject *nvmtl_writers_lock(void) {
+    static NSObject *lock; static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+// </wtl>
 static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!cb || !t || !t->_surf) return NO;
-    @synchronized ([NVMTLCommandBuffer class]) {
+    @synchronized (nvmtl_writers_lock()) {   // <wtl>
         id key = nvmtl_surface_writer_key(t);   // <wtl>
         for (id queue in nvmtl_surface_writers.keyEnumerator) {
             NSDictionary *writes = [nvmtl_surface_writers objectForKey:queue];
             NVMTLPendingSurfaceWrite *write = writes[key];
-            NVMTLCommandBuffer *writer = write ? write->buffer : nil;
-            NVMTLTexture *backing = write ? write->texture : nil;
+            NVMTLCommandBuffer *__autoreleasing writer = write ? write->buffer : nil;   // <wtl>
+            NVMTLTexture *__autoreleasing backing = write ? write->texture : nil;        // <wtl>
             const BOOL sameBacking = backing && (backing == t || (backing->_vramOn && t->_vramOn));
             if (writer && writer != cb && sameBacking && write->seed == IOSurfaceGetSeed(t->_surf)) return YES;
         }
@@ -65,9 +76,9 @@ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t)
     }
 }
 static void nvmtl_surface_register_writes(NVMTLCommandBuffer *cb) {
-    // The same lock as pending_write and finish_writes, taken here too: the map is shared with the completion thread, and
-    // its one caller holding this (recursive) lock today must not be what keeps WindowServer's heap intact.
-    @synchronized ([NVMTLCommandBuffer class]) {
+    // The same lock as pending_write and finish_writes: the map is shared with the completion thread. The one caller
+    // also holds the class lock, which keeps cb->_parts still.
+    @synchronized (nvmtl_writers_lock()) {   // <wtl>
         if (!nvmtl_surface_writers) nvmtl_surface_writers = [NSMapTable weakToStrongObjectsMapTable];
         NSMutableDictionary *writes = [nvmtl_surface_writers objectForKey:cb->_queue];
         for (NVMTLSubmissionPart *part in cb->_parts) for (NVMTLTexture *t in part->surfaces) {
@@ -86,7 +97,7 @@ static void nvmtl_surface_register_writes(NVMTLCommandBuffer *cb) {
 // older NVAccel, debug.nvaccel_surface_gpu_on=0) keeps WindowServer's own wait; that answer is re-read every second.
 static _Atomic int nvmtl_ws_marks_on = -1;
 static _Atomic uint64_t nvmtl_ws_marks_checked;
-static BOOL nvmtl_ws_kernel_waits(void) {
+BOOL nvmtl_ws_kernel_waits(void) {
     static int ws = -1;
     if (ws < 0) ws = getprogname() && !strcmp(getprogname(), "WindowServer") && !getenv("NVMTL_WS_WAIT_COMPLETION");
     if (!ws) return NO;
@@ -261,11 +272,12 @@ static void nvmtl_ws_mark_ready(NVMTLCommandBuffer *cb) {
 }
 static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
     nvmtl_ws_mark_ready(cb);
-    @synchronized ([NVMTLCommandBuffer class]) {
+    @synchronized (nvmtl_writers_lock()) {   // <wtl>
         NSMutableDictionary *writes = [nvmtl_surface_writers objectForKey:cb->_queue];
         for (id key in [writes.allKeys copy]) {   // <wtl>
             NVMTLPendingSurfaceWrite *write = writes[key];
-            if (!write->buffer || write->buffer == cb) [writes removeObjectForKey:key];
+            NVMTLCommandBuffer *__autoreleasing writer = write->buffer;   // <wtl>
+            if (!writer || writer == cb) [writes removeObjectForKey:key];
         }
         if (!writes.count) [nvmtl_surface_writers removeObjectForKey:cb->_queue];
     }
@@ -541,27 +553,46 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
     // backings once, but refresh their bytes only when it actually submits.
     part->copyInputs = nvmtl_submission_copies(part->resources, NO);
     for (NVMTLBuffer *buffer in part->copyInputs) {
-        if (buffer->_hostPtr) { part->hasHostCopies = YES; break; }
+        if (buffer->_hostPtr && !buffer->_hostRO) { part->hasHostCopies = YES; break; }   // <wtl> I-122: nothing writes read-only pages back, so no write-back can be overtaken
     }
     part->copyInputsPrepared = YES;
 }
+const char *nvmtl_log_path(void);
+static void nvmtl_census_file(const char *fmt, ...) {   // uncapped, to the plugin's own log file
+    char b[600]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
+    FILE *f = fopen(nvmtl_log_path(), "a"); if (f) { fprintf(f, "pid %d NVMTL: %s\n", getpid(), b); fclose(f); }
+}
+// <wtl> why a part was not submitted ahead (WindowServer census, syslog every 4096 refusals)
+static _Atomic unsigned long long gAheadNo[8], gAheadHostKind[4], gAheadHostBytes;
+static BOOL nvmtl_ahead_no(int why, NVMTLSubmissionPart *part) {
+    atomic_fetch_add(&gAheadNo[why], 1);
+    if (why == 5 && part) for (NVMTLBuffer *b in part->copyInputs) if (b->_hostPtr) {
+        atomic_fetch_add(&gAheadHostKind[b->_hostKind & 3], 1); atomic_fetch_add(&gAheadHostBytes, b->_hostLen); }
+    unsigned long long t = 0; for (int i = 0; i < 8; i++) t += atomic_load(&gAheadNo[i]);
+    if ((t & 1023) == 0) nvmtl_census_file("ahead census %llu refusals: cap %llu claimed %llu event %llu nocb %llu emptylast %llu HOSTCOPY %llu (nocopy %llu tiled %llu view %llu other %llu, %llu MB) noslot %llu | ahead %llu",
+        t, atomic_load(&gAheadNo[0]), atomic_load(&gAheadNo[1]), atomic_load(&gAheadNo[2]), atomic_load(&gAheadNo[3]), atomic_load(&gAheadNo[4]),
+        atomic_load(&gAheadNo[5]), atomic_load(&gAheadHostKind[1]), atomic_load(&gAheadHostKind[2]), atomic_load(&gAheadHostKind[3]), atomic_load(&gAheadHostKind[0]),
+        atomic_load(&gAheadHostBytes) >> 20, atomic_load(&gAheadNo[6]), atomic_load(&gsub_ahead));
+    return NO;
+}
+// </wtl>
 - (BOOL)nvmtlSubmitAhead {
     // a commit still putting its kernel marks in (nvmtlSubmitWithEvents) must not reach the GPU before them
     if (_executionDone || _partsRetiring || _cbError || !_committed || _commitMarking) return NO;   // <wtl>
     if (_nextSubmit < _nextPart) _nextSubmit = _nextPart;
     while (_nextSubmit < _parts.count) {
-        if (atomic_load(&gsub_inflight) >= nvmtl_gsub_cap()) return NO;
+        if (atomic_load(&gsub_inflight) >= nvmtl_gsub_cap()) return nvmtl_ahead_no(0, nil);
         NVMTLSubmissionPart *part = _parts[_nextSubmit];
         if (![part isKindOfClass:[NVMTLSubmissionPart class]]) return NO;
-        if (part->claimed) return NO;
+        if (part->claimed) return nvmtl_ahead_no(1, nil);
         if (part->waitEvent) {
-            if (!nvmtl_evfold_on() || nvmtl_evfold_promised(part->waitEvent) < part->value) return NO;
+            if (!nvmtl_evfold_on() || nvmtl_evfold_promised(part->waitEvent) < part->value) return nvmtl_ahead_no(2, nil);
             part->waitFolded = YES; _nextSubmit++; nvmtl_evfold_census(&gEvFold, "event waits ordered by the channel (no CPU hold)");
             continue;
         }
-        if (!part->commands.cb) return NO;
+        if (!part->commands.cb) return nvmtl_ahead_no(3, nil);
         if (!part->encoders && !part->resources.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
-            if (!nvmtl_evfold_on() || _nextSubmit + 1 >= _parts.count) return NO;
+            if (!nvmtl_evfold_on() || _nextSubmit + 1 >= _parts.count) return nvmtl_ahead_no(4, nil);
             [self nvmtlMarkScheduled];
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
             nvmtl_vk_cmd_abandon(&part->commands);
@@ -574,10 +605,10 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         {
             static int hold = -1;
             if (hold < 0) { const char *e = getenv("NVMTL_GSUB_HOSTPTR_LIFT"); hold = (e && *e && *e != '0') ? 0 : 1; }
-            if (hold && part->hasHostCopies) return NO;
+            if (hold && part->hasHostCopies) return nvmtl_ahead_no(5, part);
         }
         nvmtl_inflight *f = nvmtl_vk_inflight_new();
-        if (!f) return NO;
+        if (!f) return nvmtl_ahead_no(6, nil);
         for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
         [self nvmtlMarkScheduled];
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;

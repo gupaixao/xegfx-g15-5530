@@ -10,6 +10,7 @@
 #include <mach-o/nlist.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -692,19 +693,6 @@ static int nvmtl_vk_initialize(void)
         char budget[32]; snprintf(budget, sizeof budget, "%ld", nvmtl_gpu_wait_budget_ms());
         setenv("NVRM_FLUSH_TIMEOUT_MS", budget, 1);
         nvlog("vk: GPU wait budget %s ms for %s (WindowServer keeps 5000 - a frozen desktop is worse than a dropped frame)", budget, getprogname());
-    }
-    if (!getenv("MESA_SHADER_CACHE_DIR") && !getenv("XDG_CACHE_HOME") && !getenv("NVMTL_NO_MESA_CACHE_DIR")) {
-        const char *home = getenv("HOME");
-        if (!home || access(home, W_OK) != 0) {
-            char ucd[PATH_MAX], dir[PATH_MAX];
-            const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
-            if (n > 0 && n <= sizeof ucd && snprintf(dir, sizeof dir, "%snvmtl-mesa", ucd) < (int)sizeof dir) {
-                mkdir(dir, 0700);
-                if (access(dir, W_OK) == 0) { setenv("MESA_SHADER_CACHE_DIR", dir, 1);
-                    nvlog("vk: %s has no writable HOME (%s) - Mesa shader disk cache at %s", getprogname(), home ?: "unset", dir); }
-                else nvlog("vk: %s: no writable Mesa cache dir (%s) - NAK recompiles every start", getprogname(), dir);
-            }
-        }
     }
     g_lib = dlopen(NVMTL_ICD_LIB, RTLD_NOW | RTLD_LOCAL);
     if (g_lib) {
@@ -1418,23 +1406,54 @@ const char *nvmtl_image_ident(const void *addr, char *out, size_t n)
 }
 
 // i915 holds userptr pages for writing, so a read-only range (constant data, a mapped file) fails at the next submit
-// with EFAULT and ANV loses the device (N-284, WindowServer); such buffers are copied instead
-static int nvmtl_range_writable(const void *ptr, size_t size)
+// with EFAULT and ANV loses the device (N-284, WindowServer); such buffers are copied instead.
+// <wtl> I-123: 1 = all writable; 2 = all readable, each read-only part anonymous, SM_PRIVATE and referenced once (XeGfx
+// holds such a range for reading, with read-only GPU PTEs, the way macOS wires a read-only client buffer); 0 = neither:
+// a mapped file or read-only memory shared with another process (LayerKit) stays on the I-122 copy.
+// The same walk as xg_vm_x_user_ro in the kext, which refuses at the ioctl (PROBE) whatever passes here wrongly.
+static int nvmtl_range_kind(const void *ptr, size_t size)
 {
     mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)ptr, end = a + size;
+    int kind = 1;
     while (a < end) {
         mach_vm_address_t ra = a; mach_vm_size_t rs = 0; vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
         if (mach_vm_region(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS)
             return 0;
         if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-        if (ra > a || !(info.protection & VM_PROT_WRITE)) return 0;
+        if (ra > a || !(info.protection & VM_PROT_READ)) return 0;
+        if (!(info.protection & VM_PROT_WRITE)) {
+            mach_vm_address_t ea = a; mach_vm_size_t es = 0; vm_region_extended_info_data_t ei;
+            cnt = VM_REGION_EXTENDED_INFO_COUNT; obj = MACH_PORT_NULL;
+            if (mach_vm_region(mach_task_self(), &ea, &es, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&ei, &cnt, &obj) != KERN_SUCCESS)
+                return 0;
+            if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+            // <wtl> only memory private to this process: a GPU write there (Gen12's read-only PTE is unproven) reaches nobody else
+            if (ea != ra || ei.external_pager || ei.share_mode != SM_PRIVATE || ei.ref_count != 1) return 0;
+            kind = 2;
+        }
         a = ra + rs;
     }
-    return 1;
+    return kind;
 }
+static int nvmtl_range_writable(const void *ptr, size_t size) { return nvmtl_range_kind(ptr, size) == 1; }
+// XeGfx with I-123 publishes debug.xegfx_userptr_ro; an older kext would pin the range for writing and fail the submit
+static int nvmtl_kernel_userptr_ro(void)
+{
+    static int have = -1;
+    if (have < 0) { int v = 0; size_t n = sizeof v;
+        have = nvmtl_vk_vendor() == 0x8086 && !getenv("NVMTL_NO_RO_IMPORT") && sysctlbyname("debug.xegfx_userptr_ro", &v, &n, NULL, 0) == 0; }
+    return have;
+}
+static int nvmtl_vk_buffer_import_host_any(void *ptr, size_t size, nvk_buffer *out, int ro_ok, int *was_ro);
+int nvmtl_vk_buffer_import_host(void *ptr, size_t size, nvk_buffer *out) { return nvmtl_vk_buffer_import_host_any(ptr, size, out, 0, NULL); }
+// for buffers nothing ever writes through this mapping on the CPU: newBufferWithBytesNoCopy's non-managed case.
+// *was_ro tells the caller the GPU got read-only PTEs (a GPU write there faults instead of landing).
+int nvmtl_vk_buffer_import_host_readable(void *ptr, size_t size, nvk_buffer *out, int *was_ro)
+{ return nvmtl_vk_buffer_import_host_any(ptr, size, out, 1, was_ro); }
+// </wtl>
 
-int nvmtl_vk_buffer_import_host(void *ptr, size_t size, nvk_buffer *out)
+static int nvmtl_vk_buffer_import_host_any(void *ptr, size_t size, nvk_buffer *out, int ro_ok, int *was_ro)
 {
     if (nvmtl_vk_init()) return -1;
     memset(out, 0, sizeof *out);
@@ -1444,10 +1463,14 @@ int nvmtl_vk_buffer_import_host(void *ptr, size_t size, nvk_buffer *out)
                                             ptr, size, g_host_align);
         return -1;
     }
-    if (!nvmtl_range_writable(ptr, size)) {
-        static int said; if (said++ < 4) nvlog("vk: host-pointer import refused — %p (+%zu) is not all writable memory; that buffer is COPIED", ptr, size);
+    if (was_ro) *was_ro = 0;
+    const int kind = ro_ok && nvmtl_kernel_userptr_ro() ? nvmtl_range_kind(ptr, size) : nvmtl_range_writable(ptr, size);   // <wtl> I-123
+    if (!kind) {
+        static int said; if (said++ < 4) nvlog("vk: host-pointer import refused — %p (+%zu) is not all %s memory; that buffer is COPIED", ptr, size,
+                                               ro_ok && nvmtl_kernel_userptr_ro() ? "writable or private read-only" : "writable");
         return -1;
     }
+    if (was_ro) *was_ro = kind == 2;
     VkMemoryHostPointerPropertiesEXT mhp = { VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT, NULL, 0 };
     if (pvkGetMemoryHostPointerPropertiesEXT(g_dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &mhp) != VK_SUCCESS
         || !mhp.memoryTypeBits) { nvlog("vk: this pointer reports no importable memory type"); return -1; }
@@ -2034,9 +2057,57 @@ int nvmtl_vk_surface_dirty(uint32_t surfaceID, uint32_t plane) { return nvmtl_vk
 /* the same mark, given up instead of waiting when the accelerator lock is taken (NVRM_SS_PLANE_TRYLOCK; only an NVAccel
    that publishes NVAccelSurfaceWait is asked): 0 marked, 1 the lock was taken, -1 refused */
 int nvmtl_vk_surface_dirty_try(uint32_t surfaceID, uint32_t plane) { return nvmtl_vk_surface_mark_newest(surfaceID, plane, 0x40000000u); }
+// Intel has no NVK escape: the mark goes to XeGfxAccel's 'XGDR' user client (selector 1), which WindowServer's
+// sandbox lets it open. An accelerator without that selector refuses, and WindowServer keeps its own wait.
+static io_connect_t g_xe_mark_conn;
+static void nvmtl_xe_mark_open(void)
+{
+    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+    if (!s) return;
+    if (IOServiceOpen(s, mach_task_self(), 0x58474452u, &g_xe_mark_conn) != KERN_SUCCESS) g_xe_mark_conn = 0;
+    IOObjectRelease(s);
+}
+static pthread_once_t g_xe_mark_once = PTHREAD_ONCE_INIT;
+// I-120: WindowServer holds some of the surfaces it draws (display surfaces, the Mission Control and Spaces composites)
+// only read-only, so their host import was refused and its GPU writes stayed in a private image the CPU readback could
+// never put back: the panel copy read zeros, a black screen. XeGfxAccel maps the surface's own pages writable into
+// WindowServer a second time (XGDR selector 2) and that mapping is imported instead. 0 = imported, *alias to release.
+int nvmtl_vk_surface_alias_import(uint32_t sid, nvk_buffer *out, void **alias)
+{
+    *alias = NULL; memset(out, 0, sizeof *out);
+    if (!sid || !nvmtl_vk_surface_host_on() || nvmtl_vk_vendor() != 0x8086 || !g_host_align) return -1;
+    pthread_once(&g_xe_mark_once, nvmtl_xe_mark_open);
+    uint64_t in = sid, o[2] = { 0, 0 }; uint32_t n = 2;
+    if (!g_xe_mark_conn || IOConnectCallScalarMethod(g_xe_mark_conn, 2, &in, 1, o, &n) != KERN_SUCCESS || !o[0] || !o[1]) {
+        static int said; if (said++ < 4) nvlog("surface %u: no writable mapping from XeGfxAccel - private image", sid);
+        return -1;
+    }
+    const size_t len = (size_t)o[1] & ~(g_host_align - 1);
+    if (!len || nvmtl_vk_buffer_import_host((void *)(uintptr_t)o[0], len, out)) {
+        uint64_t a = o[0]; IOConnectCallScalarMethod(g_xe_mark_conn, 3, &a, 1, NULL, NULL);
+        static int said; if (said++ < 4) nvlog("surface %u: its writable mapping (%zu bytes) would not import - private image", sid, len);
+        return -1;
+    }
+    *alias = (void *)(uintptr_t)o[0];
+    static unsigned said; if (said++ < 8 || said % 1000 == 0) nvlog("surface %u: read-only here, imported through the kernel's writable mapping (%zu bytes, #%u)", sid, len, said);
+    return 0;
+}
+void nvmtl_vk_surface_unalias(void *alias)
+{
+    if (!alias || !g_xe_mark_conn) return;
+    uint64_t a = (uint64_t)(uintptr_t)alias;
+    IOConnectCallScalarMethod(g_xe_mark_conn, 3, &a, 1, NULL, NULL);
+}
 // WindowServer completion mark (NVAccel nvSurfGpuEscape), on NVK's surface escape: 0 = the kernel took it
 uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
 {
+    if (!pnvk_surface_dirty && g_dev && nvmtl_vk_vendor() == 0x8086) {
+        pthread_once(&g_xe_mark_once, nvmtl_xe_mark_open);
+        uint64_t in[2] = { surfaceID, pending ? 1u : 0u }, out = 1;
+        uint32_t n = 1;
+        if (!g_xe_mark_conn || IOConnectCallScalarMethod(g_xe_mark_conn, 1, in, 2, &out, &n) != KERN_SUCCESS) return 0x80000002u;
+        return (uint32_t)out;
+    }
     if (!pnvk_surface_dirty || !g_dev) return 0x80000002u;
     return pnvk_surface_dirty(g_dev, surfaceID, 0x80000000u | (pending ? 1u : 0u));
 }

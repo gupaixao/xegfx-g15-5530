@@ -23,6 +23,11 @@ static void nvtrace_emit(const char *fmt, ...) __attribute__((format(printf, 1, 
 #define nvtrace(...) do { if (nvmtl_trace_on()) nvtrace_emit(__VA_ARGS__); } while (0)
 static unsigned nvmtl_xe_live_mask_r(int raw);
 static NVMTLTexture *nvmtl_self_snap(NVMTLTexture *root, BOOL make);
+// xe-live bit 256 (every process) or NVMTL_NO_SELF_SNAP=1 (this process): no pre-pass copy, no barrier for a self-sampled target
+static int nvmtl_self_snap_off(void) {
+    static int env = -1; if (env < 0) { const char *e = getenv("NVMTL_NO_SELF_SNAP"); env = e && e[0] == '1'; }
+    return env || (nvmtl_xe_live_mask_r(1) & 256);
+}
 static unsigned long long nvmtl_global_trace_id(id o) {
     static char key; static unsigned long long next = 1;
     @synchronized (o) {
@@ -794,7 +799,7 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
         if (s && !nvmtl_vk_buffer_create(n, 1, &s->_b) && s->_b.map) {
             s->_storage = MTLStorageModeShared;
             memcpy(s->_b.map, (char *)base + offset, n);
-            s->_hostPtr = (char *)base + offset; s->_hostLen = n;
+            s->_hostPtr = (char *)base + offset; s->_hostLen = n; s->_hostKind = 2; s->_hostRO = _hostRO;   // <wtl> I-122
             NVMTLBuffer *src = self;   // the caller's bytes live as long as the stand-in does
             s->_hostDealloc = ^(void *p, NSUInteger l) { (void)p; (void)l; (void)src; };
             // the copy below only ever filled level 0 of slice 0, so a single-level view loses nothing
@@ -846,7 +851,7 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
             NVMTLBuffer *sb = [NVMTLBuffer new];
             if (sb && !nvmtl_vk_buffer_create((need - offset + 4095) & ~(size_t)4095, 1, &sb->_b) && sb->_b.map) {
                 sb->_storage = MTLStorageModeShared;
-                sb->_hostPtr = (char *)[self contents] + offset; sb->_hostLen = _b.size - offset;
+                sb->_hostPtr = (char *)[self contents] + offset; sb->_hostLen = _b.size - offset; sb->_hostKind = 3; sb->_hostRO = _hostRO;   // <wtl> I-122
                 memcpy(sb->_b.map, sb->_hostPtr, sb->_hostLen);
                 NVMTLBuffer *src = self;   // the caller's bytes live as long as the stand-in does
                 sb->_hostDealloc = ^(void *p, NSUInteger l) { (void)p; (void)l; (void)src; };
@@ -1033,8 +1038,12 @@ static int nvtrace_scope(uint32_t w, uint32_t h) { int was = g_trace_mute; g_tra
     g_trace_mute = g_trace_bigonly && (w < 1000 || h < 100); return was; }
 static void nvtrace_emit(const char *fmt, ...) {
     if (!nvmtl_trace_on()) return;
-    char p[96]; snprintf(p, sizeof p, "/tmp/nvmtl-trace-%d.txt", (int)getpid());
+    char p[256]; snprintf(p, sizeof p, "/tmp/nvmtl-trace-%d.txt", (int)getpid());
     int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    // a sandboxed process (iconservicesagent) may not write /tmp: the trace goes next to its own log, in its TMPDIR
+    if (fd < 0 && errno == EPERM) { extern const char *nvmtl_log_path(void); const char *lp = nvmtl_log_path();
+        const char *sl = lp ? strrchr(lp, '/') : NULL;
+        if (sl) { snprintf(p, sizeof p, "%.*s/nvmtl-trace-%d.txt", (int)(sl - lp), lp, (int)getpid()); fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0600); } }
     if (fd < 0) { static int said; if (!said++) nvlog("G15 trace: cannot open %s (errno %d)", p, errno); return; }
     char b[700]; va_list a; va_start(a, fmt); int n = vsnprintf(b, sizeof b - 1, fmt, a); va_end(a);
     if (n < 0) n = 0; if (n > (int)sizeof b - 2) n = (int)sizeof b - 2;
@@ -1222,6 +1231,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (_stTwin.img) nvmtl_vk_image_destroy(&_stTwin);
     if (!_parent && _vramOn) { nvmtl_vk_buffer_destroy(&_vramBuf); _vramOn = NO; }
     if (!_parent && _hostState > 0) { nvmtl_vk_buffer_destroy(&_hostBuf); _hostState = 0; }
+    if (!_parent && _hostAlias) { nvmtl_vk_surface_unalias(_hostAlias); _hostAlias = NULL; }
     if (_surfOwned && _surf) CFRelease(_surf);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
@@ -1361,10 +1371,28 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
 // lock is free: a page-off waiting for another surface's pending GPU write holds that lock until the write is released,
 // by the same completion thread that would be blocked here. Taken, the commit's mark stands and the re-mark is retried
 // off this thread (nvmtl_surface_remark_later).
+BOOL nvmtl_ws_kernel_waits(void);   // NVMTLEventSync.m
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return YES;
     if (r->_hostImg) {   // the GPU wrote the surface's pages themselves; a write lock only moves the seed for other processes
+        // WindowServer with kernel waits: this runs on the thread that releases the surface marks, and the lock waits for
+        // the mark the NEXT composite put on this same surface, which only this thread can release after that composite
+        // lands: every such lock sat out the kernel's 100 ms bound (218 of 1973 swaps on Raptor Lake). The seed then
+        // moves on a queue of its own; the pixels are already in the surface's pages.
+        if (!nvmtl_noseed() && nvmtl_ws_kernel_waits()) {
+            static dispatch_queue_t q; static dispatch_once_t once;
+            dispatch_once(&once, ^{ q = dispatch_queue_create("nvmtl.ws-seed", DISPATCH_QUEUE_SERIAL); });
+            IOSurfaceRef s = (IOSurfaceRef)CFRetain(r->_surf);
+            r->_surfSynced = YES;
+            dispatch_async(q, ^{
+                uint32_t seed = 0;
+                if (IOSurfaceLock(s, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(s, 0, &seed);
+                r->_surfSeed = seed ? seed : IOSurfaceGetSeed(s);
+                CFRelease(s);
+            });
+            return YES;
+        }
         uint32_t seed = 0;
         if (!nvmtl_noseed() && IOSurfaceLock(r->_surf, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(r->_surf, 0, &seed);
         r->_surfSeed = seed ? seed : IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES;
@@ -3223,10 +3251,16 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     nvmtl_retain_resource(_cb, nt);
     nvmtl_surface_cpu_dump(nt->_parent ? nt->_parent : nt);
     nvmtl_surface_in_for_cb(_cb, nt);
+    if (i < NVMTL_SNAPSLOTS) _snapSlots[i >> 6] &= ~(1ull << (i & 63));
     // the pass samples its own target: read the copy taken before the pass (nvmtl_self_snap), else put a barrier before
-    // its draws (nvmtl_self_tex_barrier); xe-live bit 256 turns both off
-    if (_target && (nt->_parent ?: nt) == (_target->_parent ?: _target) && !(nvmtl_xe_live_mask_r(1) & 256)) {
-        if (_snap && !nt->_parent) nt = _snap;
+    // its draws (nvmtl_self_tex_barrier); xe-live bit 256 or NVMTL_NO_SELF_SNAP=1 turns both off
+    if (_target && (nt->_parent ?: nt) == (_target->_parent ?: _target) && !nvmtl_self_snap_off()) {
+        // <wtl> the copy is taken here, the first time THIS pass reads its target. Taken before every later pass of a
+        // target that had read itself once, it was 73% of WindowServer's GPU time while scrolling (70 of 81 full-screen
+        // passes never read it; ~590 us per 1920x1080 copy): 66 ms a request, 25 frames/s, against 13.6 ms and 60 without.
+        if (!_snap && !nt->_parent) [self nvmtlTakeSnap];
+        // </wtl>
+        if (_snap && !nt->_parent) { nt = _snap; if (i < NVMTL_SNAPSLOTS) _snapSlots[i >> 6] |= 1ull << (i & 63); }
         else { _cb->_c.self_tex = 1; nvmtl_self_snap(_target->_parent ?: _target, YES); }
     }
     { NVMTLTexture *rt = nt->_parent ? nt->_parent : nt; nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
@@ -3639,24 +3673,60 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 - (void)useHeap:(id<MTLHeap>)h {}
 - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st {}
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
-// A pass that samples its own target reads the copy taken before the pass (_snap), so a barrier has to bring that copy up
-// to date: end the physical pass, copy the target into it, resume with LOAD. After jxy333967's patch; xe-live bit 8192 = old way
-- (void)nvmtlBarrierRefreshSnap {
-    BOOL plain = _begun && _cb->_c.in_rp && _snap && _target && _ps && !_passDepth && !_pass.ds && _passSamples <= 1 && !_resolve
+// End the physical pass, copy the target into snap, resume with LOAD. NO = this pass cannot be cut (several colour
+// attachments, depth, MSAA, a view, a visibility query) and nothing was recorded.
+- (BOOL)nvmtlCutPassAndCopy:(NVMTLTexture *)snap {
+    BOOL plain = _begun && _cb->_c.in_rp && snap && _target && _ps && !_passDepth && !_pass.ds && _passSamples <= 1 && !_resolve
         && !_visBuf && !_visActive && !_target->_parent && !_target->_viewParent && !_target->_baseLevel && !_target->_baseSlice
-        && !_pass.col_level[0] && !_pass.col_layer[0] && !_cb->_c.self_tex && !(nvmtl_xe_live_mask_r(1) & 8192);
+        && !_pass.col_level[0] && !_pass.col_layer[0] && !_cb->_c.self_tex;
     for (unsigned i = 1; plain && i < NVMTL_NCOL; i++) if (_pass.col[i]) plain = NO;
-    nvk_image *t = plain ? [_target nvi] : NULL, *sn = plain ? [_snap nvi] : NULL;
-    if (!plain || t->samples > 1 || t->layers > 1 || t->mips > 1 || t->fmt != sn->fmt || t->w != sn->w || t->h != sn->h) {
-        nvmtl_vk_cmd_barrier(&_cb->_c); return; }
+    nvk_image *t = plain ? [_target nvi] : NULL, *sn = plain ? [snap nvi] : NULL;
+    if (!plain || t->samples > 1 || t->layers > 1 || t->mips > 1 || t->fmt != sn->fmt || t->w != sn->w || t->h != sn->h) return NO;
     NVMTLRenderPipelineState *ps = _ps;
     nvmtl_vk_cmd_end_render(&_cb->_c); _begun = NO;
     int rc = nvmtl_vk_cmd_copy_image(&_cb->_c, t, 0, 0, sn, 0, 0, t->w, t->h);
     uint32_t keep = _pass.load; _pass.load |= NVMTL_LOAD_ALL;
     [self setRenderPipelineState:ps];                                              // begins the pass again and reapplies its state
     _pass.load = keep;
-    if (rc || !_begun) { [self nvmtlSamplePositionError:@"texture barrier: snapshot refresh failed"]; return; }
-    static int told; if (!told++) nvlog("texture barrier: self-read snapshot refreshed inside a pass (first time in this process)");
+    if (rc || !_begun) [self nvmtlSamplePositionError:@"self-read snapshot: the pass could not be resumed"];
+    return YES;
+}
+// <wtl>
+// A target WindowServer samples inside its own pass: on Apple GPUs that read returns the pass's starting pixels (tile
+// memory), so those draws get a copy of the target. Before the first draw call that opens the physical pass the copy is
+// simply recorded ahead of it; with the pass already open it is cut, copied and resumed. Draws made earlier in the same
+// pass are then in the copy, as they are for an immediate-mode GPU reading the attachment.
+- (void)nvmtlTakeSnap {
+    if (!(_pass.load & NVMTL_LOAD_COLOUR(0))) return;   // a pass that clears has no starting pixels to keep
+    NVMTLTexture *r = _target->_parent ?: _target, *snap = nvmtl_self_snap(r, YES);
+    if (!snap) return;
+    if (_begun) { if (![self nvmtlCutPassAndCopy:snap]) return; }
+    else if (nvmtl_vk_cmd_copy_image(&_cb->_c, [r nvi], 0, 0, [snap nvi], 0, 0, [r nvi]->w, [r nvi]->h)) return;
+    _snap = snap; if (!_cb->_resources) _cb->_resources = [NVMTLResSet new]; [_cb->_resources addObject:snap];
+}
+// </wtl>
+// A render-target barrier: the draws after it must see what the draws before it wrote, which on an immediate-mode GPU
+// (Apple's own Intel driver) is the attachment itself, read after the barrier. So the rest of the pass reads the live
+// target, with the per-draw attachment-write -> shader-read barrier (self_tex), and the slots that held the pre-pass copy
+// are bound to it again. Cutting the pass here to refresh the copy painted black blocks over WindowServer's windows (18 of
+// 30 captures while scrolling, 0 of 30 without the cut) and halved its frame rate (17 against 37 frames/s).
+// Reading the copy taken before the pass instead is wrong too: RenderBox (two colour attachments, iconservicesagent)
+// composed every icon from what a recycled texture still held of an earlier icon.
+- (void)nvmtlBarrierRefreshSnap {
+    nvmtl_vk_cmd_barrier(&_cb->_c);
+    if (_snap && _target) [self nvmtlSnapToLive];
+}
+- (void)nvmtlSnapToLive {
+    NVMTLTexture *root = _target->_parent ?: _target;
+    uint64_t slots[NVMTL_SNAPSLOTS / 64]; memcpy(slots, _snapSlots, sizeof slots);
+    _snap = nil; memset(_snapSlots, 0, sizeof _snapSlots);
+    _cb->_c.self_tex = 1;
+    unsigned n = 0;
+    for (NSUInteger i = 0; i < NVMTL_SNAPSLOTS; i++) if (slots[i >> 6] & (1ull << (i & 63))) { [self setFragmentTexture:root atIndex:i]; n++; }
+    static _Atomic unsigned told; const unsigned k = atomic_fetch_add(&told, 1);
+    if (k < 4 || (k & (k - 1)) == 0)
+        nvlog("texture barrier: %ux%u target - the rest of the pass reads the live target (%u slot(s) rebound, #%u)",
+              [root nvi]->w, [root nvi]->h, n, k + 1);
 }
 - (void)textureBarrier { [self nvmtlBarrierRefreshSnap]; }
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {}
@@ -5154,14 +5224,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
                 (unsigned long)d.colorAttachments[0].storeAction, d.colorAttachments[0].clearColor.red, d.colorAttachments[0].clearColor.green,
                 d.colorAttachments[0].clearColor.blue, d.colorAttachments[0].clearColor.alpha, (unsigned long)e->_target.pixelFormat,
                 e->_target->_parent != nil); } }
-    // A target WindowServer samples inside its own pass: on Apple GPUs that read returns the pass's starting pixels
-    // (tile memory), so give those draws a copy of the target taken before the pass begins.
     if (e->_target) nvmtl_surface_cpu_dump(e->_target->_parent ?: e->_target);   // the final display surface is never sampled
-    if (e->_target && d.colorAttachments[0].loadAction == MTLLoadActionLoad) {
-        NVMTLTexture *r = e->_target->_parent ?: e->_target, *snap = nvmtl_self_snap(r, NO);
-        if (snap && !(nvmtl_xe_live_mask_r(1) & 256) && !nvmtl_vk_cmd_copy_image(&_c, [r nvi], 0, 0, [snap nvi], 0, 0, [r nvi]->w, [r nvi]->h)) {
-            e->_snap = snap; if (!_resources) _resources = [NVMTLResSet new]; [_resources addObject:snap]; }
-    }
     if (!_resources) _resources = [NVMTLResSet new];
     if (e->_target) [_resources addObject:e->_target];
     if (d.depthAttachment.texture) [_resources addObject:d.depthAttachment.texture];
@@ -6007,6 +6070,7 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
         return;
     }
     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
+    if (b->_hostRO) return;   // <wtl> I-122: the caller's pages are read-only here, there is nothing to write back to
     const uint64_t t0 = nvmtl_perf_now();
     memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
     nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);

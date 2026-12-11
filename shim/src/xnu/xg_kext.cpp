@@ -14,6 +14,9 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <architecture/i386/pio.h>
 #include <kern/thread_call.h>
+#include <kern/thread.h>
+#include <kern/clock.h>
+#include <pexpert/pexpert.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <mach/kmod.h>
@@ -24,6 +27,7 @@
 #include "xg_fd.h"
 #include "xg_vmap.h"
 #include "xg_fbreloc.h"
+#include "xg_vm_xnu.h"
 
 extern "C" {
 void xg_start_stage(int stage);
@@ -76,6 +80,8 @@ extern unsigned int xg_spin_long;
 /* the firmware's console image, when pipe A scans it out at probe; i915's stolen allocator starts after it */
 unsigned long long xg_boot_fb_phys, xg_boot_fb_size;
 }
+
+extern "C" int xg_vblank_set(void (*fn)(void *), void *arg, int on);	/* xkpi/src/i915/xg_vblank.c */
 
 class XeGfxResident : public IOService {
 	OSDeclareDefaultStructors(XeGfxResident)
@@ -163,6 +169,9 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
 		IOSimpleLockUnlockEnableInterrupt(gLogLock, is);
 		return kIOReturnSuccess;
 	}
+	/* "xgVblank" (void (*fn)(void *), void *arg, int on): pipe A's vblank interrupt for XeGfxIntelFB */
+	if (name && name->isEqualTo("xgVblank"))
+		return xg_vblank_set((void (*)(void *))p1, p2, (int)(uintptr_t)p3) == 0 ? kIOReturnSuccess : kIOReturnNotReady;
 	return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
 OSDefineMetaClassAndStructors(XeGfxResident, IOService)
@@ -596,14 +605,8 @@ xg_run_stage(int s)
 }
 
 static int
-xegfx_stage_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+xg_run_to(int v)
 {
-	int v = gStage, err = sysctl_handle_int(nullptr, &v, 0, req);
-
-	if (err || !req->newptr)
-		return err;
-	if (v < 0 || v > 7)
-		return EINVAL;
 	IOLockLock(gStageLock);
 	while (gStage < v) {
 		int s = gStage + 1, rc = xg_run_stage(s);
@@ -614,6 +617,257 @@ xegfx_stage_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 			break;
 		gStage = s;
 	}
+	int done = gStage;
+	IOLockUnlock(gStageLock);
+	return done;
+}
+
+static int
+xegfx_stage_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	int v = gStage, err = sysctl_handle_int(nullptr, &v, 0, req);
+
+	if (err || !req->newptr)
+		return err;
+	if (v < 0 || v > 7)
+		return EINVAL;
+	xg_run_to(v);
+	return 0;
+}
+
+/*
+ * Native boot (boot-arg xegfxboot=1): IOKit matches this class on the iGPU like any GPU driver, and a kernel thread
+ * does what the test script did from userspace: stages 1-7, then arms the accelerator's display pipe. The service
+ * stays busy while the stages run. NVRAM xegfx-boot-starts guards it: a start is counted before the hardware is touched
+ * and cleared by userspace once the desktop is confirmed; a count left over makes the next boot decline, so XeGfx
+ * stays unloaded and the manual path still works. -xegfxoff declines always.
+ */
+#define XG_BOOT_VAR "xegfx-boot-starts"
+
+static unsigned
+xg_boot_starts(IORegistryEntry *o)
+{
+	OSObject *v = o->copyProperty(XG_BOOT_VAR);
+	OSData *d = OSDynamicCast(OSData, v);
+	unsigned n = (d && d->getLength() >= 1) ? *(const unsigned char *)d->getBytesNoCopy() : 0;
+
+	OSSafeReleaseNULL(v);
+	return n;
+}
+
+static unsigned
+xg_uptime_ms(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return (unsigned)(ns / NSEC_PER_MSEC);
+}
+
+/* the accelerator and AGDC publish their sysctls when their own start finishes, so retry until the write is accepted */
+static bool
+xg_boot_set(const char *name, int v)
+{
+	for (int i = 0; i < 150; i++) {
+		if (sysctlbyname(name, nullptr, nullptr, &v, sizeof(v)) == 0)
+			return true;
+		IOSleep(100);
+	}
+	IOLog("XeGfx: boot: sysctl %s=%d never accepted\n", name, v);
+	return false;
+}
+
+/*
+ * IOGraphics gives a framebuffer its controller in IOFramebuffer::open(). Arming the accelerator's display pipe before
+ * that delivers a mode change into a NULL controller (panic at CR2 0x120 in getAttributeExt, 2026-12-10). open() also
+ * publishes IOFBUIScale while it holds the controller gate, so once the property exists a later call waits for it.
+ */
+static bool
+xg_boot_wait_fb_open(void)
+{
+	OSDictionary *m = IOService::serviceMatching("XeGfxIntelFramebuffer");
+	IOService *fb = m ? IOService::waitForMatchingService(m, 60ULL * NSEC_PER_SEC) : nullptr;
+	bool open = false;
+
+	OSSafeReleaseNULL(m);
+	for (int i = 0; fb && !open && i < 600; i++) {
+		OSObject *p = fb->copyProperty("IOFBUIScale");
+		open = p != nullptr;
+		OSSafeReleaseNULL(p);
+		if (!open)
+			IOSleep(100);
+	}
+	OSSafeReleaseNULL(fb);
+	if (!open)
+		IOLog("XeGfx: boot: the framebuffer was never opened: the display pipe stays off\n");
+	return open;
+}
+
+/*
+ * AGDC and the display pipe capability have to be there before anyone opens the framebuffer. WindowServer asks
+ * IOPresentment for its display map once, about 20 ms after the open; without AGDC it gets none, composites in
+ * software and the first WindowServer of every boot crashes (3 of 3 boots, 2026-12-10). Neither write calls into the
+ * framebuffer. AGDC comes up on a thread call and wants the framebuffer service to exist, so wait for it, and ask
+ * again only when it reports a failure.
+ */
+static bool
+xg_boot_publish_display_services(void)
+{
+	if (!xg_boot_set("debug.xegfx_agdc_k5", 1) || !xg_boot_set("debug.nvaccel_iop", 1) ||
+	    !xg_boot_set("debug.xegfx_agdc", 1))
+		return false;
+	for (int i = 0; i < 1500; i++) {
+		int up = 0, v = 1;
+		size_t len = sizeof(up);
+
+		if (sysctlbyname("debug.xegfx_agdc", &up, &len, nullptr, 0) == 0) {
+			if (up == 1)
+				return true;
+			if (up < 0 && i % 10 == 9)
+				sysctlbyname("debug.xegfx_agdc", nullptr, nullptr, &v, sizeof(v));
+		}
+		IOSleep(10);
+	}
+	IOLog("XeGfx: boot: AGDC never came up\n");
+	return false;
+}
+
+/*
+ * The accelerator registers the panel only after the framebuffer has published to it, which can come after the
+ * framebuffer is open. A write before that is accepted and does nothing, and WindowServer then gets no Metal device
+ * and aborts in CoreDisplay (2026-12-10), so write until debug.nvaccelfb reads 1.
+ */
+static bool
+xg_boot_arm_display(void)
+{
+	for (int i = 0; i < 300; i++) {
+		int v = 3, armed = 0;
+		size_t len = sizeof(armed);
+
+		sysctlbyname("debug.nvaccelfb", nullptr, nullptr, &v, sizeof(v));
+		if (sysctlbyname("debug.nvaccelfb", &armed, &len, nullptr, 0) == 0 && armed == 1)
+			return true;
+		IOSleep(50);
+	}
+	IOLog("XeGfx: boot: the accelerator never took the display\n");
+	return false;
+}
+
+class XeGfxBoot : public IOService {
+	OSDeclareDefaultStructors(XeGfxBoot)
+public:
+	IOService *probe(IOService *provider, SInt32 *score) override;
+	bool start(IOService *provider) override;
+private:
+	static void run(void *self, wait_result_t);
+};
+OSDefineMetaClassAndStructors(XeGfxBoot, IOService)
+
+IOService *
+XeGfxBoot::probe(IOService *provider, SInt32 *score)
+{
+	int on = 0, off = 0;
+
+	if (PE_parse_boot_argn("-xegfxoff", &off, sizeof(off)))
+		return nullptr;
+	if (!PE_parse_boot_argn("xegfxboot", &on, sizeof(on)) || on != 1)
+		return nullptr;
+	IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane);
+	if (o == nullptr)
+		return nullptr;
+	unsigned n = xg_boot_starts(o);
+	o->release();
+	if (n) {
+		IOLog("XeGfx: boot: the last native start was never confirmed: declining\n");
+		return nullptr;
+	}
+	return IOService::probe(provider, score);
+}
+
+bool
+XeGfxBoot::start(IOService *provider)
+{
+	if (!IOService::start(provider))
+		return false;
+	IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane);
+	if (o == nullptr)
+		return false;
+	unsigned char one = 1;
+	OSData *d = OSData::withBytes(&one, 1);
+	bool counted = d && o->setProperty(XG_BOOT_VAR, d);
+	OSSafeReleaseNULL(d);
+	o->release();
+	if (!counted)
+		return false;	/* no guard, no native boot */
+	thread_t t;
+	adjustBusy(1);
+	retain();
+	if (kernel_thread_start(&XeGfxBoot::run, this, &t) != KERN_SUCCESS) {
+		release();
+		adjustBusy(-1);
+		return false;
+	}
+	thread_deallocate(t);
+	registerService();
+	return true;
+}
+
+void
+XeGfxBoot::run(void *self, wait_result_t)
+{
+	XeGfxBoot *me = (XeGfxBoot *)self;
+	unsigned t0 = xg_uptime_ms();
+	int done = xg_run_to(7);
+	unsigned t1 = xg_uptime_ms();
+	bool services = done == 7 && xg_boot_publish_display_services();
+	unsigned t2 = xg_uptime_ms();
+	unsigned t3 = 0;
+	bool armed = false;
+
+	/* IOKit must be able to go quiet while we wait for whoever opens the framebuffer */
+	me->adjustBusy(-1);
+	if (services && xg_boot_wait_fb_open()) {
+		t3 = xg_uptime_ms();
+		armed = xg_boot_arm_display();
+	}
+	char b[160];
+	snprintf(b, sizeof(b), "start %u ms, stages %d at %u ms, display services %d at %u ms, fb open at %u ms, armed %d at %u ms",
+	    t0, done, t1, services, t2, t3, armed, xg_uptime_ms());
+	me->setProperty("XeGfxBootTimes", b);
+	IOLog("XeGfx: boot: %s\n", b);
+	me->release();
+	thread_terminate(current_thread());
+}
+
+/* compute stress after stage 6, in chunks: write the seconds, read back 1 (passed) or the negative errno */
+static int gStressRc;
+static unsigned long long gStressBatches;
+
+static int
+xegfx_stress_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	int v = gStressRc, err = sysctl_handle_int(nullptr, &v, 0, req);
+
+	if (err || !req->newptr)
+		return err;
+	if (v < 1 || v > 120)
+		return EINVAL;
+	IOLockLock(gStageLock);
+	if (gStage < 6) {
+		IOLockUnlock(gStageLock);
+		return ENXIO;
+	}
+	struct xg_i915_stress st;
+	int rc = xg_i915_stress(&st, v);
+
+	gStressRc = rc ? rc : 1;
+	gStressBatches += st.batches;
+	IOLog("XeGfx: stress %d: %lld ms, %llu batches (%llu total), %llu walkers, resets %u/%u, slot %d fence %d bad %u postsync %u\n",
+	    gStressRc, st.ms, st.batches, gStressBatches, st.walkers, st.resets, st.engine_resets, st.failed_slot,
+	    st.fence_error, st.bad_qwords, st.postsync);
+	printf("xegfx: stress %d: %lld ms, %llu batches (%llu total), resets %u/%u, slot %d fence %d bad %u postsync %u\n",
+	    gStressRc, st.ms, st.batches, gStressBatches, st.resets, st.engine_resets, st.failed_slot,
+	    st.fence_error, st.bad_qwords, st.postsync);
 	IOLockUnlock(gStageLock);
 	return 0;
 }
@@ -743,6 +997,8 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_trace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
     "I", "1 = write the newest console line to NVRAM xegfx-step whenever it changes, outside the stages too");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_stage, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xegfx_stage_sysctl,
     "I", "highest XeGfx stage done; write N to run stages up to N (1 shim, 2 probe, 3 bus, 4 drm/i915, 5 exec, 6 store, 7 Metal accelerator)");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_stress, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xegfx_stress_sysctl,
+    "I", "write seconds (1-120) to run the compute stress; reads 1 passed or the negative errno of the last run");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_results, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_results_sysctl, "S", "per-stage result: 0 not run, 1 pass, negative failure");
 static int
@@ -762,13 +1018,65 @@ xegfx_mem_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 	xg_mem_diag(b, sizeof(b));
 	return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
+/* g15: debug.xegfx_freq reads like Linux's gt_*_freq_mhz files; xegfx_freq_min/max/boost write them (MHz) */
+static int
+xegfx_freq_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char b[192];
+
+	if (gRunning || gStage < 4)
+		snprintf(b, sizeof(b), "i915 not attached");
+	else
+		xg_i915_freq(b, sizeof(b));
+	return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+static int
+xegfx_freq_set_sysctl(struct sysctl_oid *, void *arg1, int, struct sysctl_req *req)
+{
+	int v = 0, err = sysctl_handle_int(nullptr, &v, 0, req);
+
+	if (err || !req->newptr)
+		return err;
+	if (v <= 0 || gRunning || gStage < 4)
+		return EINVAL;
+	return xg_i915_set_freq((int)(uintptr_t)arg1, (unsigned int)v) ? EINVAL : 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_freq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_freq_sysctl, "A",
+    "GPU frequencies in MHz, as Linux's gt_*_freq_mhz files");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_freq_min, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED, (void *)0, 0, xegfx_freq_set_sysctl, "I",
+    "write MHz: min_freq_mhz");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_freq_max, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED, (void *)1, 0, xegfx_freq_set_sysctl, "I",
+    "write MHz: max_freq_mhz");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_freq_boost, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED, (void *)2, 0, xegfx_freq_set_sysctl, "I",
+    "write MHz: boost_freq_mhz");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_mem, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_mem_sysctl, "A",
     "XeGfx M_NOWAIT reserve per size class and its misses");
+/* <wtl> execbuf phase timers (xkpi/src/i915/i915_gem_execbuffer.c) */
+extern "C" unsigned long long xg_eb_ns[24], xg_eb_max[24], xg_eb_slow[24], xg_eb_calls, xg_eb_bufs, xg_eb_binds;
+static int
+xegfx_eb_sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+	static const char *const name[24] = {"setup", "engine", "lookup", "reloc", "create", "submit", "release",
+	    "r_throttle", "r_lock", "r_pin", "r_fences", "r_reserve", "v_pages", "v_rpm", "v_lockvm", "v_work",
+	    "v_stash", "v_mapstash", "v_mutex", "v_insert", "v_bind", "v_commit", "v_unlock", "v_end"};
+	char b[2048];
+	int n = snprintf(b, sizeof(b), "calls %llu bufs %llu binds %llu", xg_eb_calls, xg_eb_bufs, xg_eb_binds);
+
+	for (int i = 0; i < 24 && n < (int)sizeof(b); i++)
+		n += snprintf(b + n, sizeof(b) - n, " | %s us %llu max %llu slow %llu", name[i], xg_eb_ns[i] / 1000,
+		    xg_eb_max[i] / 1000, xg_eb_slow[i]);
+	return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_eb, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_eb_sysctl, "A",
+    "execbuf wall time per phase");
+/* </wtl> */
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_fd, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_fd_sysctl, "A",
     "XeGfx node instances by state and the fd lock holder");
 SYSCTL_INT(_debug, OID_AUTO, xegfx_running, CTLFLAG_RD | CTLFLAG_LOCKED, &gRunning, 0, "stage in progress");
 SYSCTL_INT(_debug, OID_AUTO, xegfx_progress, CTLFLAG_RD | CTLFLAG_LOCKED, &xg_progress, 0, "last breadcrumb");
 SYSCTL_INT(_debug, OID_AUTO, xegfx_wdog, CTLFLAG_RW | CTLFLAG_LOCKED, &gWdog, 0, "stage stall panic, seconds");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_userptr_ro, CTLFLAG_RD | CTLFLAG_LOCKED, &xg_userptr_ro_count, 0,
+    "userptr objects held read-only (I-123)");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xegfx_hold_sysctl,
     "I", "panic unless reset to 0 within this many seconds (0 disarms)");
 static int xegfx_log_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
@@ -780,9 +1088,12 @@ SYSCTL_STRING(_debug, OID_AUTO, xegfx_env, CTLFLAG_RW | CTLFLAG_LOCKED, xg_env, 
 static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_stage, &sysctl__debug_xegfx_results, &sysctl__debug_xegfx_fd, &sysctl__debug_xegfx_mem, &sysctl__debug_xegfx_running,
 	&sysctl__debug_xegfx_progress, &sysctl__debug_xegfx_wdog, &sysctl__debug_xegfx_env, &sysctl__debug_xegfx_log,
-	&sysctl__debug_xegfx_hold,
+	&sysctl__debug_xegfx_hold, &sysctl__debug_xegfx_userptr_ro,
+	&sysctl__debug_xegfx_stress,
 	&sysctl__debug_xegfx_trace,
 	&sysctl__debug_xegfx_spin,
+	&sysctl__debug_xegfx_eb,
+	&sysctl__debug_xegfx_freq, &sysctl__debug_xegfx_freq_min, &sysctl__debug_xegfx_freq_max, &sysctl__debug_xegfx_freq_boost,
 };
 
 /* Linux's struct va_format, the argument of "%pV" */

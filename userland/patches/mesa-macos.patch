@@ -517,20 +517,75 @@ index e504a82..88a1b32 100644
  if get_option('vulkan-layers').contains('intel-nullhw')
    subdir('nullhw-layer')
  endif
-diff --git a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
-index 7048757..ef257b4 100644
---- a/src/intel/vulkan/meson.build
-+++ b/src/intel/vulkan/meson.build
-@@ -329,6 +329,9 @@ libvulkan_intel = shared_library(
-   link_args : [vulkan_icd_link_args, ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections],
-   link_depends : vulkan_icd_link_depends,
-   install : true,
-+  # macOS: the generated entrypoint tables reference every Vulkan entrypoint weakly; Mach-O weak_import still
-+  # wants a definition at link time, so undefined symbols must be allowed (as targets/lavapipe/meson.build does).
-+  override_options : ['b_lundef=@0@'.format(host_machine.system() == 'darwin' ? 'false' : get_option('b_lundef').to_string())],
- )
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 66a3f5b..032f75c 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -96,6 +96,9 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#if DETECT_OS_APPLE
++#include <limits.h>
++#endif
+ #include "utime.h"
  
- if with_symbols_check
+ #include "util/blob.h"
+@@ -879,6 +882,7 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+  *
+  *   $MESA_SHADER_CACHE_DIR/mesa_shader_cache*
+  *   $XDG_CACHE_HOME/mesa_shader_cache*
++ *   confstr(_CS_DARWIN_USER_CACHE_DIR)/mesa_shader_cache* (macOS)
+  *   $HOME/.cache/mesa_shader_cache*
+  *   <pwd.pw_dir>/.cache/mesa_shader_cache*
+  *
+@@ -937,6 +941,24 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+       }
+    }
+ 
++#if DETECT_OS_APPLE
++   /* macOS keeps per-user caches in the directory confstr() names, where
++    * Metal keeps its own shader cache. Inside an App Sandbox it is the app's
++    * container, writable where $HOME is not.
++    */
++   if (!path) {
++      char darwin_cache[PATH_MAX];
++      size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, darwin_cache,
++                         sizeof(darwin_cache));
++
++      if (n > 0 && n <= sizeof(darwin_cache)) {
++         /* NULL when it cannot be created: $HOME is tried next, as before. */
++         path = concatenate_and_mkdir(mem_ctx, darwin_cache, cache_dir_name,
++                                      mkdir);
++      }
++   }
++#endif
++
+    if (!path) {
+       const char *home = os_get_option("HOME");
+ 
+@@ -1003,8 +1025,20 @@ bool
+ disk_cache_enabled()
+ {
+    /* If running as a users other than the real user disable cache */
+-   if (!__normal_user())
++   if (!__normal_user()) {
++#if DETECT_OS_APPLE
++      /* launchd starts daemons such as WindowServer and loginwindow as root
++       * and they drop to a role user, so euid != uid is their normal state.
++       * The check guards against an unprivileged caller steering a setuid
++       * program through its environment; with root as the real user there
++       * is no such caller.
++       */
++      if (getuid() != 0)
++         return false;
++#else
+       return false;
++#endif
++   }
+ 
+    /* At user request, disable shader cache entirely.
+     * Disk cache is not enabled by default for android, for most
 diff --git a/src/util/futex.c b/src/util/futex.c
 index df3e949..44585aa 100644
 --- a/src/util/futex.c
@@ -630,3 +685,82 @@ index f560519..90fed58 100644
     /* VK_EXT_drm_format_modifier
      *
      * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
+diff --git a/src/vulkan/util/vk_dispatch_table_gen.py b/src/vulkan/util/vk_dispatch_table_gen.py
+index c2776d2..cf110e3 100644
+--- a/src/vulkan/util/vk_dispatch_table_gen.py
++++ b/src/vulkan/util/vk_dispatch_table_gen.py
+@@ -595,6 +595,18 @@ static bool vk_function_is_stub(PFN_vkVoidFunction func)
+ {
+    return (func == vk_entrypoint_stub) || (get_function_target(func) == get_function_target(vk_entrypoint_stub));
+ }
++#elif defined(__APPLE__)
++/* The hidden weak fallbacks emitted by vk_entrypoints_gen.py for entrypoints
++ * nobody implements all live in this section of the image.
++ */
++extern const char vk_entrypoint_stubs_start[] __asm("section$start$__TEXT$__vk_epstub");
++extern const char vk_entrypoint_stubs_end[] __asm("section$end$__TEXT$__vk_epstub");
++
++static bool vk_function_is_stub(PFN_vkVoidFunction func)
++{
++   const char *address = (const char *)func;
++   return address >= vk_entrypoint_stubs_start && address < vk_entrypoint_stubs_end;
++}
+ #endif
+ 
+ <%def name="dispatch_table_from_entrypoints(type)">
+@@ -612,6 +624,8 @@ void vk_${type}_dispatch_table_from_entrypoints(
+ #ifdef _MSC_VER
+             assert(entry[i] != NULL);
+             if (vk_function_is_stub(entry[i]))
++#elif defined(__APPLE__)
++            if (entry[i] == NULL || vk_function_is_stub(entry[i]))
+ #else
+             if (entry[i] == NULL)
+ #endif
+@@ -626,6 +640,8 @@ void vk_${type}_dispatch_table_from_entrypoints(
+ #ifdef _MSC_VER
+             assert(entry[i] != NULL);
+             if (disp[disp_index] == NULL && !vk_function_is_stub(entry[i]))
++#elif defined(__APPLE__)
++            if (disp[disp_index] == NULL && entry[i] != NULL && !vk_function_is_stub(entry[i]))
+ #else
+             if (disp[disp_index] == NULL)
+ #endif
+diff --git a/src/vulkan/util/vk_entrypoints_gen.py b/src/vulkan/util/vk_entrypoints_gen.py
+index 9dbe00e..ae5376a 100644
+--- a/src/vulkan/util/vk_entrypoints_gen.py
++++ b/src/vulkan/util/vk_entrypoints_gen.py
+@@ -158,10 +158,23 @@ TEMPLATE_C = Template(COPYRIGHT + """
+ #define VK_ENTRY_USE_WEAK 1
+ #include "${header}"
+ 
++#ifdef __APPLE__
++#define VK_ENTRY_STUB_ATTRS __attribute__ ((weak, visibility("hidden"), \
++   section("__TEXT,__vk_epstub,regular,pure_instructions")))
++#endif
++
+ /* Weak aliases for all potential implementations. These will resolve to
+  * NULL if they're not defined, which lets the resolve_entrypoint() function
+  * either pick the correct entry point.
+  *
++ * Mach-O has no static resolution of an undefined weak reference to NULL:
++ * ld64 either refuses it or, with -undefined dynamic_lookup, turns each one
++ * into a flat-namespace bind that dyld searches across every image of the
++ * process at load time. So on Apple, as /alternatename does on MSVC, every
++ * entrypoint gets a hidden weak definition here; a regular definition from
++ * the driver wins at static link time. The fallbacks live in their own
++ * section, which is how vk_function_is_stub() tells them apart.
++ *
+  * MSVC uses different decorated names for 32-bit versus 64-bit. Declare
+  * all argument sizes for 32-bit because computing the actual size would be
+  * difficult.
+@@ -186,6 +199,9 @@ TEMPLATE_C = Template(COPYRIGHT + """
+ #endif
+ #endif
+ #else
++#ifdef __APPLE__
++    VKAPI_ATTR VK_ENTRY_STUB_ATTRS ${e.return_type} VKAPI_CALL ${p}_${e.name}(${e.decl_params()}) { __builtin_trap(); }
++#endif
+     % if entrypoints == device_entrypoints:
+       % for v in tmpl_variants:
+     extern template

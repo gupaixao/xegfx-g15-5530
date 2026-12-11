@@ -534,6 +534,20 @@ __attribute__((constructor)) static void nvmtl_angle_allow_nvidia(void)
     if (cur && *cur) snprintf(v, sizeof v, "%s:%s", cur, rule); else snprintf(v, sizeof v, "%s", rule);
     setenv(key, v, 1);
 }
+// XeGfx native boot (the XeGfxBoot service exists): the kext can only arm the display pipe once WindowServer has
+// opened the framebuffer, and WindowServer asks Metal for a device about 30 ms after that. Refusing then leaves it
+// without a GPU and it aborts in CoreDisplay, so WindowServer waits here for the arm, 10 s at most.
+static void nvmtl_wait_native_arm(const char *me)
+{
+    if (strcmp(me, "WindowServer")) return;
+    io_service_t boot = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XeGfxBoot"));
+    if (!boot) return;
+    IOObjectRelease(boot);
+    int ms = 0;
+    while (!nvmtl_accel_armed() && ms < 10000) { usleep(20000); ms += 20; }
+    nvlog("  native boot: waited %d ms for the display pipe, armed %d", ms, nvmtl_accel_armed());
+}
+
 static bool nvmtl_process_is_allowed(void)
 {
     const char *me = getprogname();
@@ -563,6 +577,7 @@ static bool nvmtl_process_is_allowed(void)
         bool armedOnly = false;
         if (*p == '!') { armedOnly = true; p++; while (*p == ' ' || *p == '\t') p++; }
         if (strcmp(p, "*") && strcmp(p, me)) continue;
+        if (armedOnly && !nvmtl_accel_armed()) nvmtl_wait_native_arm(me);
         if (armedOnly && !nvmtl_accel_armed()) {
             nvlog("  '%s' is armed-only and debug.nvaccelfb reads 0 -- no device (arm it with sysctl -w debug.nvaccelfb=1)", me);
             break;
@@ -1012,17 +1027,28 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     // <wtl>
     // Intel/AMD: the image is laid over the surface's own pages (explicit linear layout, the surface's bytesPerRow), so
     // what the GPU draws is in the surface when the command buffer completes, and CPU writes need no upload (I-108).
-    if (surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_host_on()) {
-        size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
+    // I-121: each plane of a multi-plane surface (420v video, WindowServer's video and preview layers) the same way, at
+    // its offset in the surface; they went to private images uploaded with a CPU copy and a GPU wait on WindowServer's
+    // thread at every new frame (4000 uploads in minutes, the video stalling while its sound ran on).
+    const size_t nplanes = surf ? IOSurfaceGetPlaneCount(surf) : 0;
+    const uintptr_t sb0 = surf ? (uintptr_t)IOSurfaceGetBaseAddress(surf) : 0;
+    const uintptr_t sbp = (surf && nplanes > 1) ? (uintptr_t)IOSurfaceGetBaseAddressOfPlane(surf, (uint32_t)plane) : sb0;
+    if (surf && (nplanes <= 1 ? plane == 0 : (plane < nplanes && sb0 && sbp >= sb0)) && nvmtl_vk_surface_host_on()) {
+        size_t row = nplanes > 1 ? IOSurfaceGetBytesPerRowOfPlane(surf, (uint32_t)plane) : IOSurfaceGetBytesPerRow(surf);
+        size_t sh = nplanes > 1 ? IOSurfaceGetHeightOfPlane(surf, (uint32_t)plane) : IOSurfaceGetHeight(surf);
+        const size_t poff = sbp - sb0;
         if ((size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % 32 == 0
-            && !nvmtl_vk_surface_host_import(IOSurfaceGetBaseAddress(surf), IOSurfaceGetAllocSize(surf), &t->_hostBuf)) {
-            if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &t->_hostBuf, 0, row, &t->_i)) {
+            && (!nvmtl_vk_surface_host_import(IOSurfaceGetBaseAddress(surf), IOSurfaceGetAllocSize(surf), &t->_hostBuf)
+                || !nvmtl_vk_surface_alias_import(IOSurfaceGetID(surf), &t->_hostBuf, &t->_hostAlias))) {
+            if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &t->_hostBuf, poff, row, &t->_i)) {
                 t->_hostState = 1; t->_hostImg = YES; t->_surfSeed = IOSurfaceGetSeed(surf); t->_surfSynced = YES;
                 static unsigned n; if (n++ < 8 || n % 2000 == 0)
-                    nvlog("surface %u %ux%u pitch %zu -> an image in the surface's own pages (no copies)", (unsigned)IOSurfaceGetID(surf), w, h, row);
+                    nvlog("surface %u %ux%u pitch %zu plane %lu/%zu at +%zu -> an image in the surface's own pages (no copies)", (unsigned)IOSurfaceGetID(surf), w, h, row,
+                          (unsigned long)plane, nplanes, poff);
                 return 0;
             }
             nvmtl_vk_buffer_destroy(&t->_hostBuf); t->_hostState = 0;
+            nvmtl_vk_surface_unalias(t->_hostAlias); t->_hostAlias = NULL;
         }
     }
     // </wtl>

@@ -10,8 +10,12 @@
 #include "xg_vm_xnu.h"
 #include <libkern/OSAtomic.h>
 #include <sys/proc.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_region.h>
 extern "C" int xg_printf(const char *, ...) __attribute__((__format__(__printf__, 1, 2)));
 static SInt32 xg_vm_hold_logs;
+static SInt32 xg_vm_ro_logs;
+extern "C" vm_map_t get_task_map(task_t);	/* com.apple.kpi.unsupported */
 
 /* osfmk/i386/pmap.h: the bounds of XNU's direct map; exported by the kernel but not declared in the SDK */
 
@@ -288,6 +292,66 @@ xg_vm_x_hold_user(unsigned long long uaddr, unsigned int npages, int writable, u
 	xm->md = md;
 	xm->prepared = true;
 	return xm;
+}
+
+/*
+ * I-123: Apple's IOAccelSysMemory::withClientBuffer walks the client's range with mach_vm_region and wires it
+ * kIODirectionOut when any region lacks VM_PROT_WRITE (in protection or max protection), kIODirectionInOut otherwise,
+ * so newBufferWithBytesNoCopy on read-only memory is zero-copy on macOS. i915 instead pins userptr pages FOLL_WRITE
+ * and refuses I915_USERPTR_READ_ONLY on Gen11/12 (has_read_only off for HSDES 1807136187), so here the range is
+ * classified first: anonymous read-only memory may be held for reading, with the GPU PTE without RW
+ * (i915_gem_object_set_readonly). Whether Gen12 enforces that PTE is not proven (HSDES 1807136187), so a read-only
+ * region is accepted only when a GPU write could reach nobody but this process: anonymous (no external pager),
+ * SM_PRIVATE with an object reference count of 1, or SM_PRIVATE_ALIASED (vm_map_region_walk reports it only when every
+ * reference to the object comes from this map: the same memory mapped twice in this process). A mapped file, the
+ * shared cache, memory shared with another process (SM_SHARED/SM_TRUESHARED/SM_SHARED_ALIASED, LayerKit's backing
+ * stores) or copy-on-write shared after a fork (SM_COW, ref_count > 1) returns -1, and the plugin copies it (I-122).
+ */
+int xg_userptr_ro_count;
+
+extern "C" int
+xg_vm_x_user_ro(unsigned long long uaddr, unsigned long long len)
+{
+	task_t task = current_task();
+	vm_map_t map;
+	mach_vm_address_t a = uaddr, end = uaddr + len;
+	int ro = 0;
+
+	if (task == kernel_task || len == 0 || end < a)
+		return -1;
+	map = get_task_map(task);
+	while (a < end) {
+		mach_vm_address_t ra = a;
+		mach_vm_size_t rs = 0;
+		vm_region_basic_info_data_64_t bi;
+		mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+		mach_port_t obj = MACH_PORT_NULL;
+
+		if (mach_vm_region(map, &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj) != KERN_SUCCESS ||
+		    ra > a || !(bi.protection & VM_PROT_READ))
+			return -1;
+		if (!(bi.protection & VM_PROT_WRITE)) {
+			/* only the read-only regions pay for the extended walk (it looks at every page) */
+			vm_region_extended_info_data_t ei;
+			mach_vm_address_t ea = a;
+			mach_vm_size_t es = 0;
+
+			cnt = VM_REGION_EXTENDED_INFO_COUNT;
+			if (mach_vm_region(map, &ea, &es, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&ei, &cnt, &obj) != KERN_SUCCESS ||
+			    ea != ra || ei.external_pager ||
+			    !((ei.share_mode == SM_PRIVATE && ei.ref_count == 1) || ei.share_mode == SM_PRIVATE_ALIASED)) {
+				if (OSIncrementAtomic(&xg_vm_ro_logs) < 8)
+					xg_printf("xegfx: userptr: read-only 0x%llx + 0x%llx refused (%s, share %u, refs %u, tag %u, pid %d)\n",
+					    (unsigned long long)ra, (unsigned long long)rs, ea != ra ? "region moved" :
+					    ei.external_pager ? "file-backed" : "not private to this process", ea == ra ? ei.share_mode : 0,
+					    ea == ra ? ei.ref_count : 0, ea == ra ? ei.user_tag : 0, proc_selfpid());
+				return -1;
+			}
+			ro = 1;
+		}
+		a = ra + rs;
+	}
+	return ro;
 }
 
 extern "C" unsigned long long

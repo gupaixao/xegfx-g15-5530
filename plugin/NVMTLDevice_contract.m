@@ -7,6 +7,9 @@
 #import <Metal/Metal.h>
 #import "NVMTLObjects.h"
 #import <IOSurface/IOSurfaceRef.h>
+#include <mach/mach_vm.h>
+#include <stdatomic.h>
+#include <mach/vm_region.h>
 @implementation NVMTLDevice (Contract)
 - (NSUInteger)doubleFPConfig { return 0; }
 - (NSUInteger)featureProfile { return 10002; }
@@ -53,17 +56,52 @@ static void nvbt(const char *tag, int *count, int max);
         b->_b = b->_shadow; memset(&b->_shadow, 0, sizeof b->_shadow);
         return b;
     }
-    if (nvmtl_vk_buffer_import_host(a0, a1, &b->_b) == 0) {
+    // <wtl> I-123: read-only anonymous pages (ImageIO's decoded wallpaper, LayerKit's client backing stores) are imported
+    // too, as macOS does: XeGfx holds them for reading and gives the GPU read-only PTEs. The copy below (I-122) stays for
+    // what the kext refuses (a mapped file) or an older kext.
+    int ro = 0;
+    if (nvmtl_vk_buffer_import_host_readable(a0, a1, &b->_b, &ro) == 0) {
         static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: IMPORTED the caller's pages (%lu bytes at %p) \u2014 zero copy", (unsigned long)a1, a0);
+        if (ro) {
+            b->_hostRO = YES;   // no _hostPtr (nothing to resync), but the tiled/view stand-ins over these pages inherit it: no sync-out into them
+            static _Atomic unsigned long long n, by; const unsigned long long k = atomic_fetch_add(&n, 1) + 1; atomic_fetch_add(&by, a1);
+            if (!(k & (k - 1))) nvlog("newBufferWithBytesNoCopy: %llu read-only buffers IMPORTED zero-copy (%llu MB, last %lu bytes at %p)",
+                                      k, atomic_load(&by) >> 20, (unsigned long)a1, a0);
+        }
         return b;
     }
+    // </wtl>
     if (nvmtl_vk_buffer_create(a1, 1, &b->_b) || !b->_b.map) {
         nvmtl_alloc_failed("newBufferWithBytesNoCopy");
         nvlog("newBufferWithBytesNoCopy: could neither import nor allocate %lu bytes -> nil", (unsigned long)a1);
         return nil;
     }
     memcpy(b->_b.map, a0, a1);
-    b->_hostPtr = a0; b->_hostLen = (size_t)a1;
+    // <wtl> I-122: WindowServer hands over pages it can only read (ImageIO's decoded wallpaper, 33 MB at 4K; LayerKit's
+    // client backing stores), so the import above is refused and this copy is all the GPU sees. Resyncing it at every
+    // submission (and holding the part back from submit-ahead for it) cost a 33 MB memcpy per composite. Pages that are
+    // private to this process and can never be made writable again (max protection without write) cannot change: one
+    // copy is the whole contract. Pages that are read-only here but shared can still be rewritten by their owner, so they
+    // keep the per-submission resync, but nothing on this side ever writes them back.
+    {
+        mach_vm_address_t ra = (mach_vm_address_t)a0; mach_vm_size_t rs = 0; natural_t depth = 8;
+        vm_region_submap_info_data_64_t ri; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        const kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &ra, &rs, &depth, (vm_region_recurse_info_t)&ri, &cnt);
+        const BOOL covers = kr == KERN_SUCCESS && ra <= (mach_vm_address_t)a0 && ra + rs >= (mach_vm_address_t)a0 + a1;
+        const BOOL ro = covers && !(ri.protection & VM_PROT_WRITE);
+        const BOOL frozen = ro && !(ri.max_protection & VM_PROT_WRITE) && ri.share_mode == SM_PRIVATE;
+        static _Atomic unsigned long long nf, nr, nw, bf;
+        if (frozen) {
+            const unsigned long long k = atomic_fetch_add(&nf, 1) + 1; atomic_fetch_add(&bf, a1);
+            if (!(k & (k - 1))) nvlog("newBufferWithBytesNoCopy: %llu read-only private buffers copied ONCE (%llu MB) - their pages can never change (last: %lu bytes, tag %u)",
+                                      k, atomic_load(&bf) >> 20, (unsigned long)a1, ri.user_tag);
+            return b;
+        }
+        b->_hostPtr = a0; b->_hostLen = (size_t)a1; b->_hostKind = 1; b->_hostRO = ro;
+        const unsigned long long k = atomic_fetch_add(ro ? &nr : &nw, 1) + 1;
+        if (!(k & (k - 1))) nvlog("newBufferWithBytesNoCopy: %llu %s buffers resynced at every submission (last: %lu bytes, tag %u share %u)",
+                                  k, ro ? "read-only SHARED" : "writable", (unsigned long)a1, covers ? ri.user_tag : 0, covers ? ri.share_mode : 0);
+    }
     { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: COPIED %lu bytes at %p (import alignment %zu) \u2014 resynced at every submission",
                                           (unsigned long)a1, a0, nvmtl_vk_host_import_align()); }
     return b;

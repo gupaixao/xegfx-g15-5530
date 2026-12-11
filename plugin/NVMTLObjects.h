@@ -18,7 +18,7 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
 }
 @class NVMTLHeap;
 @interface NVMTLBuffer : NSObject <MTLBuffer> { @public nvk_buffer _b; MTLStorageMode _storage; NVMTLHeap *_heap; NSUInteger _heapOffset;
-    void *_hostPtr; size_t _hostLen; id _hostDealloc;
+    void *_hostPtr; size_t _hostLen; id _hostDealloc; unsigned _hostKind; BOOL _hostRO; // kind: 1 NoCopy copy, 2 tiled stand-in, 3 view stand-in; RO: the caller's pages cannot be written by this process
     NVMTLHeap *_subHeap; NSUInteger _subCharge; BOOL _aliased;
     nvk_buffer _shadow; int _syncOut; int _zshadow;
     NSUInteger _dirtyLo, _dirtyHi; } @end
@@ -47,6 +47,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
   nvk_buffer _vramBuf; BOOL _vramOn;
   nvk_buffer _hostBuf; int8_t _hostState;   // the surface's own pages imported (Intel/AMD); -1 refused
+  void *_hostAlias;   // I-120: the kernel's writable mapping of those pages, when WindowServer's own is read-only
   BOOL _hostImg;   // the image itself lives in those pages: no copies in or out
   BOOL _stex;
   uint64_t _resid;
@@ -193,8 +194,10 @@ extern id gNVMTLMainDevice;
 @interface NVMTLAccelerationStructureCommandEncoder : NSObject <MTLAccelerationStructureCommandEncoder> { @public NVMTLCommandBuffer *_cb; } @end
 uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int *instance, uint32_t *instance_count, NSMutableSet *track);
 #define NVMTL_NBUFAT 32   /* buffer argument indices an encoder tracks (Metal has 31) */
+#define NVMTL_SNAPSLOTS 128   /* fragment texture indices that may hold a self-sampled target's pre-pass copy */
 @interface NVMTLRenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
   @public NVMTLCommandBuffer *_cb; NVMTLTexture *_target; NVMTLTexture *_snap; float _clear[4]; BOOL _begun;
+  uint64_t _snapSlots[NVMTL_SNAPSLOTS / 64];   // fragment indices bound to _snap instead of the target (nvmtlSnapToLive)
   NVMTLTexture *_resolve; uint32_t _passSamples;
   int _cull; uint32_t _passFmt; int _passDepth;
   uint32_t _load; BOOL _hasVP, _hasSC; float _vp[6]; uint32_t _sc[4];

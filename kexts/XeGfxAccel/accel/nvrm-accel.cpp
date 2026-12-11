@@ -224,13 +224,86 @@ OSDefineMetaClassAndStructors(IOAccelNVRMCarrier, IOService)
 #ifdef NMX_XEGFX
 // WindowServer's sandbox lets it open /dev/dri read-only but never ioctl(2) a device node; it may open IOAccel*
 // user clients. libdrm sends its ioctls here with the minor of its read-only fd, XeGfx checks the caller opened it.
+static unsigned nvXeSurfMark(unsigned int id, bool pending);
+extern "C" void *_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(void *root, unsigned int id, task_t task);
+extern "C" void *_ZNK9IOSurface19getMemoryDescriptorEv(void *surface);
+// I-120: WindowServer draws into display surfaces it holds only a read-only mapping of (the plugin's host import refuses
+// them), so its GPU writes went to a private image that could never be copied back, and the panel copy read zeros:
+// black frames whenever WindowServer presented one. NVIDIA gives such a surface VRAM in the kernel; here the kernel maps
+// the surface's own pages writable into WindowServer a second time, and the plugin imports that mapping. Only
+// WindowServer, only surfaces it can look up; the mappings live in its client and go when the client closes.
+static IOService *gXeSurfRoot;
+static IOLock *gXeMapLock;
+static SInt64 gCntXeAlias, gCntXeAliasRefused, gCntXeAliasLive;
+static bool nvXeIsWindowServer(void) { char nm[32] = { 0 }; proc_selfname(nm, sizeof nm); return !strcmp(nm, "WindowServer"); }
 class IOAccelXeGfxDRMClient : public IOUserClient {
     OSDeclareDefaultStructors(IOAccelXeGfxDRMClient)
+    OSArray *fMaps = nullptr;
+    IOReturn surfAlias(uint32_t id, uint64_t *addr, uint64_t *len) {
+        if (!nvXeIsWindowServer() || !id) return kIOReturnNotPermitted;
+        if (!gXeMapLock) { IOLock *l = IOLockAlloc(); if (!l || !OSCompareAndSwapPtr(nullptr, l, &gXeMapLock)) { if (l) IOLockFree(l); } }
+        if (!gXeMapLock) return kIOReturnNoMemory;
+        if (!gXeSurfRoot) {
+            OSDictionary *m = serviceMatching("IOSurfaceRoot");
+            if (m) { gXeSurfRoot = waitForMatchingService(m, 1000ULL * 1000 * 1000); m->release(); }
+            if (!gXeSurfRoot) return kIOReturnNotReady;
+        }
+        void *surf = _ZN13IOSurfaceRoot13lookupSurfaceEjP4task(gXeSurfRoot, id, current_task());
+        if (!surf) { OSAddAtomic64(1, &gCntXeAliasRefused); return kIOReturnNotFound; }
+        IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
+        IOMemoryMap *map = md ? md->createMappingInTask(current_task(), 0, kIOMapAnywhere) : nullptr;
+        ((OSObject *)surf)->release();
+        if (!map) { OSAddAtomic64(1, &gCntXeAliasRefused); return kIOReturnVMError; }
+        IOLockLock(gXeMapLock);
+        if (!fMaps) fMaps = OSArray::withCapacity(16);
+        const bool kept = fMaps && fMaps->setObject(map);
+        IOLockUnlock(gXeMapLock);
+        *addr = map->getAddress(); *len = map->getLength();
+        map->release();
+        if (!kept) return kIOReturnNoMemory;
+        const SInt64 n = OSAddAtomic64(1, &gCntXeAlias); OSAddAtomic64(1, &gCntXeAliasLive);
+        if (n < 6 || (n & 0x3ff) == 0) ALOG("surface alias: surface %u -> %llu writable bytes at %#llx for WindowServer (#%lld)", id, *len, *addr, (long long)n + 1);
+        return kIOReturnSuccess;
+    }
+    IOReturn surfUnalias(uint64_t addr) {
+        if (!gXeMapLock) return kIOReturnNotFound;
+        IOLockLock(gXeMapLock);
+        IOReturn r = kIOReturnNotFound;
+        for (unsigned i = 0; fMaps && i < fMaps->getCount(); i++) {
+            IOMemoryMap *m = OSDynamicCast(IOMemoryMap, fMaps->getObject(i));
+            if (m && m->getAddress() == addr) { fMaps->removeObject(i); r = kIOReturnSuccess; OSAddAtomic64(-1, &gCntXeAliasLive); break; }
+        }
+        IOLockUnlock(gXeMapLock);
+        return r;
+    }
 public:
+    void free() APPLE_KEXT_OVERRIDE {
+        if (fMaps) { OSAddAtomic64(-(SInt64)fMaps->getCount(), &gCntXeAliasLive); fMaps->release(); fMaps = nullptr; }
+        IOUserClient::free();
+    }
     IOReturn clientClose() APPLE_KEXT_OVERRIDE { terminate(); return kIOReturnSuccess; }
     IOReturn externalMethod(uint32_t sel, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
                             OSObject *, void *) APPLE_KEXT_OVERRIDE {
         static IOService *res;
+        // selector 1: WindowServer's surface pending/ready mark (surface id, pending). NVIDIA sends it on NVK's surface
+        // escape, which ANV does not have; without it WindowServer waits for the GPU after every composite
+        if (sel == 1) {
+            if (a->scalarInputCount != 2 || a->scalarOutputCount != 1) return kIOReturnBadArgument;
+            a->scalarOutput[0] = nvXeSurfMark((unsigned int)a->scalarInput[0], a->scalarInput[1] != 0);
+            return kIOReturnSuccess;
+        }
+        // selector 2: a writable mapping of a surface's own pages (surface id -> address, length); 3 drops it (address)
+        if (sel == 2) {
+            if (a->scalarInputCount != 1 || a->scalarOutputCount != 2) return kIOReturnBadArgument;
+            uint64_t ad = 0, ln = 0;
+            IOReturn r = surfAlias((uint32_t)a->scalarInput[0], &ad, &ln);
+            a->scalarOutput[0] = ad; a->scalarOutput[1] = ln;
+            return r;
+        }
+        if (sel == 3) {
+            if (a->scalarInputCount != 1) return kIOReturnBadArgument;
+            return surfUnalias(a->scalarInput[0]);
+        }
         if (sel != 0 || a->scalarInputCount != 3 || a->scalarOutputCount != 1) return kIOReturnBadArgument;
         if (!res) { OSDictionary *m = serviceMatching("XeGfxResident"); if (m) res = waitForMatchingService(m, 1000ULL * 1000 * 1000); }
         if (!res) return kIOReturnNotAttached;
@@ -526,6 +599,16 @@ public:
                  when, i, *(const volatile uint8_t *)(p + 0x298), *(const volatile uint8_t *)(p + 0x282));
         }
     }
+    // true when the display machine already holds a pipe that drives this framebuffer
+    bool familyHasPipeFor(const IOService *fb) {
+        const uint8_t *dm = (const uint8_t *)fDM;
+        unsigned n = fDM->getFramebufferCount();
+        for (unsigned p = 0; p < n && p < 16; p++) {
+            const uint8_t *pipe = *(const uint8_t *const volatile *)(dm + 0x88 + 8 * p);
+            if (pipe && *(IOService *const volatile *)(pipe + 0x98) == fb) return true;
+        }
+        return false;
+    }
     unsigned registerPendingLocked(const char *why) {
         unsigned added = 0;
         for (unsigned i = 0; i < kNvMaxFB; i++) {
@@ -542,6 +625,17 @@ public:
             }
             if (fFBRegistered & (1u << i)) continue;
             if (i == 4 && !gNvIgpu) break;   // the Intel panel waits for debug.nvaccel_igpu=1
+            // When the accelerator is up before WindowServer opens the framebuffer (a boot with no script), the family
+            // adds the pipe by itself (measured 10-12: count 0 at start, 1 before this walk). Record that pipe: asking
+            // again adds nothing, and the accelerator would never be marked armed.
+            if (familyHasPipeFor(fb)) {
+                ALOG("  %s: index %u already has a pipe from the family", why, i);
+                fFBRegistered |= 1u << i;
+                gNvHeadsRegistered = fFBRegistered;
+                gNvHeadsPiped |= 1u << i;
+                added++;
+                continue;
+            }
             unsigned b = fDM->getFramebufferCount();
             ALOG("  %s: calling found_framebuffer(%s index %u) -- count before %u", why, fb->getName(), i, b);
             fDM->found_framebuffer((IOFramebuffer *)fb);
@@ -600,15 +694,16 @@ public:
         if (!fFB) { ALOG("registerFramebuffer(%d): no framebuffer has published yet", how); return false; }
         unsigned before = fDM->getFramebufferCount();
         ALOG("registerFramebuffer(%d): framebuffer count before = %u", how, before);
+        unsigned piped = 0;
         if (how == 2) {
             if (before != 0) ALOG("  already %u -- refusing to re-run the family's sweep", before);
             else { ALOG("  re-running IOAccelDisplayMachine::start(pci) -- the family's own sweep"); fDM->start(fPCI); }
         } else {
-            registerPendingLocked("sysctl");
+            piped = registerPendingLocked("sysctl");
         }
         unsigned after = fDM->getFramebufferCount();
         ALOG("  framebuffer count after = %u", after);
-        if (after > before) { onCountGrewLocked(); return true; }
+        if (after > before || (piped && !gNvAccelArmed)) { onCountGrewLocked(); return true; }
         return false;
     }
     const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
@@ -812,7 +907,10 @@ public:
         return IOGraphicsAccelerator2::probe(provider, score);
     }
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
+#ifndef NMX_XEGFX
+        // -nvoff and its boot guard belong to the NVIDIA driver; the Intel accelerator over XeGfx starts regardless
         { if (nvrm_driver_off()) return false; }
+#endif
 #ifdef NMX_ACCEL
         // NMXGPU decides which AMD/Intel GPUs are driven (nmxamd=1 / nmxintel=1 / nullmoth-gpu); this accelerator only
         // starts on a device it has claimed, so a GPU macOS drives itself never gets a second accelerator
@@ -1256,11 +1354,15 @@ class IOAccelDisplayPipeTransaction2 {
 public:
     IOSurface *getPlaneIOSurface(unsigned int, unsigned int) const;
     OSObject  *getPlaneResource(unsigned int, unsigned int) const;
+    unsigned long long getTransactionOptions() const;
+    unsigned long long getPlaneTransactionOptions(unsigned int) const;
+    unsigned long long getTransactionDirtyBits() const;
 };
 
 static int    gNvIop = 0;
 static SInt64 gCntIopOk, gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSurf, gCntIopBlank;
 static SInt64 gCntIopOkHead[kNvMaxFB];
+static SInt64 gCntIopMultiPlane;
 #define NVIOP_LOG_MAX 40
 static unsigned gIopLogs = 0;
 #define NVIOPLOG(fmt, ...) do { if (gIopLogs < NVIOP_LOG_MAX) { gIopLogs++; ALOG("iop: " fmt, ##__VA_ARGS__); } } while (0)
@@ -1541,6 +1643,18 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     IOSurface *s  = txn->getPlaneIOSurface(0, 0);
     OSObject  *ro = txn->getPlaneResource(0, 0);
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
+    // I-120: only plane 0 is copied to the panel; a transaction that also carries planes 1-2 (a video or other layer
+    // WindowServer hands to a hardware plane) would lose them. Counted, and the first ones described. The family keeps
+    // three planes (a 0x168-byte kalloc_type of 0x70-byte planes on 26.7.3) and its getters do not check the index.
+    for (unsigned pl = 1; pl < 3; pl++) {
+        IOSurface *ps = txn->getPlaneIOSurface(pl, 0); OSObject *pr = txn->getPlaneResource(pl, 0);
+        if (!ps && !pr) continue;
+        const SInt64 k = OSAddAtomic64(1, &gCntIopMultiPlane);
+        if (k < 24) ALOG("iop: transaction %#llx plane %u carries %s %u %llux%llu fmt %#x (plane opts %#llx, plane 0 surface %u)",
+                         txn->getTransactionOptions(), pl, ps ? "surface" : "resource", ps ? ps->getSurfaceID() : 0u,
+                         ps ? ps->getWidth() : 0ull, ps ? ps->getHeight() : 0ull, ps ? ps->getPixelFormat() : 0u,
+                         txn->getPlaneTransactionOptions(pl), s ? s->getSurfaceID() : 0u);
+    }
 
     const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false;
     NVResource *res = OSDynamicCast(NVResource, ro);
@@ -1632,7 +1746,16 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         if (v) nz++;
         if (v != first) varied++;
     }
-    if (!varied) OSAddAtomic64(1, &gCntIopBlank);
+    if (!varied) {
+        const SInt64 k = OSAddAtomic64(1, &gCntIopBlank);
+        static SInt32 gBlankLogs;
+        if (gBlankLogs < 40) {
+            OSIncrementAtomic(&gBlankLogs);
+            ALOG("iop: BLANK frame #%lld: %s %u %ux%u pitch %u, every sample %#08x (nonzero %u); txn opts %#llx dirty %#llx plane0 opts %#llx",
+                 (long long)k + 1, fromRes ? "resource" : "surface", s ? s->getSurfaceID() : 0u, w, h, pitch, first, nz,
+                 txn->getTransactionOptions(), txn->getTransactionDirtyBits(), txn->getPlaneTransactionOptions(0));
+        }
+    }
     if ((n <= 3 || n == 600 || nh == 0) && gIopK6Logs < 12) {
         OSIncrementAtomic(&gIopK6Logs);
         ALOG("iop: K6 transaction #%lld (head %u #%lld) on the panel: %ux%u pitch %u from %s — 64 samples: nonzero %u varied %u", (long long)n, head, (long long)nh, w, h, pitch,
@@ -1712,6 +1835,12 @@ NVACCEL_CNT(nvaccel_iop_empty,        gCntIopEmpty,       "K3: transactions with
 NVACCEL_CNT(nvaccel_iop_src_res,      gCntIopSrcRes,      "K3: frames sourced from our VRAM resource");
 NVACCEL_CNT(nvaccel_iop_src_surf,     gCntIopSrcSurf,     "K3: frames sourced from the IOSurface memory");
 NVACCEL_CNT(nvaccel_iop_blank,        gCntIopBlank,       "K6: frames copied whose 64 samples were all ONE colour (a blank frame)");
+NVACCEL_CNT(nvaccel_iop_multiplane,   gCntIopMultiPlane,  "I-120: transactions that carried a plane other than 0 (never copied)");
+#ifdef NMX_XEGFX
+NVACCEL_CNT(nvaccel_xe_alias,         gCntXeAlias,        "I-120: writable surface mappings given to WindowServer");
+NVACCEL_CNT(nvaccel_xe_alias_refused, gCntXeAliasRefused, "I-120: surface mappings refused (no surface, or it would not map)");
+NVACCEL_CNT(nvaccel_xe_alias_live,    gCntXeAliasLive,    "I-120: surface mappings WindowServer still holds");
+#endif
 static SInt64 gCntIopCopySkip;
 NVACCEL_CNT(nvaccel_iop_copy_skip,    gCntIopCopySkip,    "frames kept on the panel because the surface's newest pixels were not yet in system memory");
 static int    gIopFlip = 0;
@@ -1787,6 +1916,18 @@ static void nvSurfMark(unsigned int id, bool pending)
     IOLockUnlock(l);
     OSAddAtomic64(1, &gCntSurfMarks);
 }
+#ifdef NMX_XEGFX
+// 0 = taken. Only WindowServer's own marks, so no other process can hold a swap (same rule as nvSurfGpuEscape)
+static unsigned nvXeSurfMark(unsigned int id, bool pending)
+{
+    if (!gSurfGpuOn) return 1;
+    char nm[32] = { 0 };
+    proc_selfname(nm, sizeof nm);
+    if (strcmp(nm, "WindowServer")) return 1;
+    if (id) nvSurfMark(id, pending);
+    return 0;
+}
+#endif
 static bool nvSurfWaitReady(unsigned int id)
 {
     IOLock *l = gSurfPendLock;
@@ -1859,7 +2000,11 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok);         sysctl_register_oid(&sysctl__debug_nvaccel_iop_fail);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_empty);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_res);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_surf);
-    sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_skip);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank); sysctl_register_oid(&sysctl__debug_nvaccel_iop_multiplane);
+#ifdef NMX_XEGFX
+    sysctl_register_oid(&sysctl__debug_nvaccel_xe_alias); sysctl_register_oid(&sysctl__debug_nvaccel_xe_alias_refused); sysctl_register_oid(&sysctl__debug_nvaccel_xe_alias_live);
+#endif
+      sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_skip);
 #ifdef NMX_XEGFX
     nvXeVblSysctls();
 #endif

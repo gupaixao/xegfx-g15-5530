@@ -89,6 +89,13 @@ xg_misc_fw_request(const char *name, void **datap, unsigned long *lenp, unsigned
 		*lenp = b->len;
 		return (0);
 	}
+	/*
+	 * OSKextRequestResource does not answer for a kext in the auxiliary collection, so each missing name cost the
+	 * whole timeout and three of them tripped the stage watchdog (G15, stage 4). With images linked in, a name
+	 * that is not there does not exist.
+	 */
+	if (xg_fw_embedded[0].name != nullptr)
+		return (ENOENT);
 	r = (xg_fw_req *)IOMallocZero(sizeof(*r));
 	if (r == nullptr)
 		return (ENOMEM);

@@ -109,6 +109,7 @@ enum { NVP_BEGIN, NVP_BUFNEW, NVP_BUFPOOL, NVP_BUFDEL, NVP_HEAP, NVP_SYNCIN, NVP
 uint64_t nvmtl_perf_now(void);
 void nvmtl_perf_note(int what, uint64_t t0, uint64_t bytes);
 int  nvmtl_vk_buffer_import_host(void *ptr, size_t size, nvk_buffer *out);
+int  nvmtl_vk_buffer_import_host_readable(void *ptr, size_t size, nvk_buffer *out, int *was_ro);   // <wtl> I-123: also anonymous read-only ranges
 size_t nvmtl_vk_host_import_align(void);
 #define NVMTL_MAX_GEOMS 256
 typedef struct { void *as; uint64_t addr; size_t size; int instance; } nvk_accel;
@@ -222,6 +223,8 @@ extern void (*nvmtl_pre_submit_hook)(void);
 int  nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes);
 int  nvmtl_vk_surface_host_on(void);
 int  nvmtl_vk_surface_host_import(void *base, size_t alloc, nvk_buffer *out);
+int  nvmtl_vk_surface_alias_import(uint32_t sid, nvk_buffer *out, void **alias);
+void nvmtl_vk_surface_unalias(void *alias);
 int  nvmtl_vk_image_xfer_host(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes, int to_image);
 int  nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes);
 int  nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes);

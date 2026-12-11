@@ -3,6 +3,7 @@
 // for WindowServer (I-108). Lives in the AuxKC because IONDRVSupport is in the system collection.
 // <wtl> fork: nvgfx | author: watchthelight </wtl>
 #include <IOKit/ndrvsupport/IONDRVFramebuffer.h>
+#include <IOKit/ndrvsupport/IOMacOSVideo.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSData.h>
@@ -24,6 +25,7 @@
 static const char *xifbModelName(uint16_t dev)
 {
     switch (dev) {
+    case 0xa78b: return "Intel Raptor Lake UHD";
     case 0x7d67: case 0x7d41: return "Intel Arrow Lake Xe-LPG";
     case 0x7d51: case 0x7dd1: return "Intel Arrow Lake Xe-LPG+";
     case 0x7d40: case 0x7d45: case 0x7d55: case 0x7dd5: return "Intel Meteor Lake Xe-LPG";
@@ -62,7 +64,7 @@ static void xifbGuardClear()
 // kmutil places a kext in a kernel collection only with a _kmod_info symbol (Xcode generates it; this build does not)
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.12", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
 
@@ -125,6 +127,8 @@ static bool xifbReadEdid(uint8_t *edid, int *len)
     *len = want;
     return true;
 }
+#include "../XeGfxAGDC/nvrm-agdc-k5.h"   // the timing record XeGfxAGDC reads from this framebuffer ("NVRMTiming")
+
 // pipe A's frame counter over about half a second: the refresh rate the firmware's mode runs at, in 16.16
 static uint32_t xifbMeasureHz()
 {
@@ -139,20 +143,38 @@ static uint32_t xifbMeasureHz()
     return ns ? (uint32_t)(((uint64_t)frames << 16) * 1000000000ull / ns) : 0;
 }
 // the EDID detailed timing nearest the measured rate, so the reported refresh is the panel's exact one
-static uint32_t xifbSnapHz(const uint8_t *e, int len, uint32_t meas)
+static uint32_t xifbSnapHz(const uint8_t *e, int len, uint32_t meas, const uint8_t **pick = nullptr)
 {
     uint32_t best = meas, bd = ~0u;
+    const uint8_t *bp = nullptr;
     auto dtd = [&](const uint8_t *d) {
         uint32_t clk = (d[0] | d[1] << 8) * 10000u; if (!clk) return;
         uint32_t ht = d[2] | (d[4] & 0xf0) << 4, hb = d[3] | (d[4] & 0x0f) << 8;
         uint32_t vt = d[5] | (d[7] & 0xf0) << 4, vb = d[6] | (d[7] & 0x0f) << 8;
         uint64_t tot = (uint64_t)(ht + hb) * (vt + vb); if (!tot) return;
         uint32_t hz = (uint32_t)(((uint64_t)clk << 16) / tot), d0 = hz > meas ? hz - meas : meas - hz;
-        if (d0 < bd) { bd = d0; best = hz; }
+        if (d0 < bd) { bd = d0; best = hz; bp = d; }
     };
     for (int i = 0; i < 4; i++) dtd(e + 54 + 18 * i);
     if (len >= 256 && e[128] == 0x02) for (int o = e[130]; o >= 4 && o + 18 <= 127; o += 18) dtd(e + 128 + o);
-    return (meas && bd > meas / 50) ? meas : best;    // more than 2 % off: keep the measurement
+    const bool off = meas && bd > meas / 50;
+    if (pick) *pick = off ? nullptr : bp;
+    return off ? meas : best;    // more than 2 % off: keep the measurement
+}
+// the chosen detailed timing as the record AGDC answers kAGDCLinkConfig from: what this panel says about itself
+static void xifbTimingRecord(const uint8_t *d, uint32_t *t)
+{
+    uint32_t clk = (d[0] | d[1] << 8) * 10000u;
+    uint32_t ha = d[2] | (d[4] & 0xf0) << 4, hb = d[3] | (d[4] & 0x0f) << 8;
+    uint32_t va = d[5] | (d[7] & 0xf0) << 4, vb = d[6] | (d[7] & 0x0f) << 8;
+    uint32_t hso = d[8] | (d[11] & 0xc0) << 2, hsw = d[9] | (d[11] & 0x30) << 4;
+    uint32_t vso = d[10] >> 4 | (d[11] & 0x0c) << 2, vsw = (d[10] & 0x0f) | (d[11] & 0x03) << 4;
+    const bool separate = (d[17] & 0x18) == 0x18;
+    t[NVK5_T_TAG] = NVK5_TIMING_TAG; t[NVK5_T_PCLK] = clk;
+    t[NVK5_T_HVIS] = ha; t[NVK5_T_HSS] = ha + hso; t[NVK5_T_HSE] = ha + hso + hsw; t[NVK5_T_HTOT] = ha + hb;
+    t[NVK5_T_VVIS] = va; t[NVK5_T_VSS] = va + vso; t[NVK5_T_VSE] = va + vso + vsw; t[NVK5_T_VTOT] = va + vb;
+    t[NVK5_T_REFRESH_MHZ] = (uint32_t)((uint64_t)clk * 1000 / ((uint64_t)(ha + hb) * (va + vb)));
+    t[NVK5_T_HSYNCPOS] = separate && (d[17] & 0x02); t[NVK5_T_VSYNCPOS] = separate && (d[17] & 0x04);
 }
 
 
@@ -178,6 +200,24 @@ static uint32_t xifbSnapHz(const uint8_t *e, int len, uint32_t meas)
 #define XIFB_P1_STRIDE 0x70188
 #define XIFB_P1_SIZE   0x70190
 
+// Panel backlight: the PCH PWM that i915 drives on Cannon Point and later (cnp_set_backlight). The GOP leaves it
+// running at the VBT's frequency, so only the duty cycle is written here. macOS does the rest by itself once the
+// framebuffer says it has a built-in LCD: IOGraphics attaches AppleBacklightDisplay, and AppleBacklight's panel
+// handler (matched on the PNLF ACPI device) talks to the framebuffer through the 'bklt' and 'bksv' attributes.
+// Brightness keys, the Displays slider and dimming all go through that.
+#define XIFB_BL_CTL     0xc8250                      // bit 31: PWM enabled
+#define XIFB_BL_PERIOD  0xc8254
+#define XIFB_BL_DUTY    0xc8258
+#define XIFB_BL_MAX     0xffffu                      // AppleBacklight keeps its level table in 16 bits
+#define XIFB_ATTR_BKLT  0x626b6c74u                  // 'bklt'
+#define XIFB_ATTR_BKSV  0x626b7376u                  // 'bksv'
+
+// Vblank. Apple's boot NDRV has no vertical blank interrupt, so IOGraphics never got one and macOS paced the whole
+// desktop at its 30 Hz fallback. The GPU's interrupt belongs to XeGfx, which enables pipe A's vblank for us and calls
+// back from it ("xgVblank"). IOGraphics turns it on only now and then to resynchronise (vblThrottle, which needs the
+// detailed timing below), so this costs next to nothing when idle.
+#define XIFB_VBL_SLOTS  4
+
 class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     OSDeclareDefaultStructors(XeGfxIntelFramebuffer)
     uint8_t fEdid[256]; int fEdidLen = 0; uint32_t fHz16 = 0;
@@ -185,6 +225,16 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     IOBufferMemoryDescriptor *fCurMem = nullptr; IOMemoryMap *fCurMap = nullptr; uint32_t *fCurKva = nullptr;
     uint64_t fCurPte[XIFB_CUR_DIM * XIFB_CUR_DIM * 4 / 4096] = {};
     IOSimpleLock *fCurLock = nullptr; bool fCurReady = false, fCurDdb = false, fCurOn = false;
+    uint16_t fDevice = 0; uint32_t fDdbStart = 0, fDdbLast = 0;
+    // g15: what differs between display engines, as i915 does it. Meteor/Arrow Lake (0x7dxx) put a PAT index in GGTT
+    // PTEs (mtl_ggtt_pte_encode; everything older sets only "present", gen8_ggtt_pte_encode)
+    bool isMtl() const { return (fDevice & 0xff00) == 0x7d00; }
+    // Tiger Lake, Rocket Lake and Alder/Raptor Lake-S are display 12, with no SAGV watermark registers
+    // (HAS_HW_SAGV_WM is display 13 and later): there 0x70158 is cursor watermark level 6
+    bool isDisplay12() const {
+        const uint16_t d = fDevice & 0xfff0;
+        return (fDevice & 0xff00) == 0x9a00 || (fDevice & 0xff00) == 0x4c00 || d == 0x4680 || d == 0x4690 || d == 0xa780;
+    }
     uint32_t rd(uint32_t o) { return fR[o / 4]; }
     void wr(uint32_t o, uint32_t v) { fR[o / 4] = v; }
     void waitFrame() { uint32_t a = rd(0x70040); for (int i = 0; i < 50 && rd(0x70040) == a; i++) IODelay(500); }
@@ -203,17 +253,19 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         // height - 1, bits 31:16) bytes, the same arithmetic as fbr_target_scanned() in xg_fbreloc.h. A tiled plane has
         // another stride unit, so it is refused rather than guessed at. The idea of not pinning the address comes from a
         // public fork's 0.9.5 (a laptop whose GOP sits at 0xff600000); this check is our own.
-        // PLANE_BUF_CFG stays pinned (start 0, end 0x7ff: all 2048 DBUF blocks): curDdb() carves the cursor's 32 blocks
-        // out of exactly that allocation and writes plane 1 back as 0x07df0000. A different split would be overwritten
-        // blindly. That depends on the display engine's DBUF, not on a GGTT address, so it is not machine specific here.
+        // g15: plane 1's DBUF allocation is whatever the firmware gave it, read as i915 does (skl_ddb_entry_init_from_hw:
+        // start in bits 11:0, last block in bits 27:16). All 2048 blocks on the Legion, 1024-2047 here (Raptor Lake-S).
+        // curDdb() carves the cursor's 32 blocks from its end. A GOP framebuffer at GGTT 0 is also valid.
         const uint32_t surf = rd(XIFB_P1_SURF), pctl = rd(XIFB_P1_CTL);
         const uint64_t fbBytes = ((uint64_t)(rd(XIFB_P1_STRIDE) & 0x7ffu) * 64u) * (((rd(XIFB_P1_SIZE) >> 16) & 0xffffu) + 1u);
         const uint64_t fbEnd = (uint64_t)surf + ((fbBytes + 0xfffu) & ~0xfffull);
         const bool tiled = (pctl & (7u << 10)) != 0;                       // PLANE_CTL_TILED bits 12:10, 0 is linear
         const bool overlap = !fbBytes || fbEnd > XIFB_CUR_GGTT;      // the block must end at or below our 64 pages (also refuses one above)
-        if (rd(XIFB_CUR_CTL) || !surf || (surf & 0xfffu) || tiled || overlap || rd(XIFB_P1_BUF) != 0x07ff0000u) {
+        const uint32_t ddb = rd(XIFB_P1_BUF);
+        fDdbStart = ddb & 0xfffu; fDdbLast = (ddb >> 16) & 0xfffu;
+        if (rd(XIFB_CUR_CTL) || (surf & 0xfffu) || tiled || overlap || fDdbLast < fDdbStart + 255u) {
             XIFBLOG("hw cursor off: display not as the GOP left it (cur %08x surf %08x end %llx buf %08x ctl %08x)", rd(XIFB_CUR_CTL),
-                    surf, (unsigned long long)fbEnd, rd(XIFB_P1_BUF), pctl);
+                    surf, (unsigned long long)fbEnd, ddb, pctl);
             return false;
         }
         const size_t bytes = XIFB_CUR_DIM * XIFB_CUR_DIM * 4;
@@ -225,22 +277,22 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         for (unsigned i = 0; i < sizeof fCurPte / sizeof fCurPte[0]; i++) {
             IOByteCount len = 0; addr64_t pa = fCurMem->getPhysicalSegment((IOByteCount)i * 4096, &len, kIOMemoryMapperNone);
             if (!pa || (pa & 0xfff)) { XIFBLOG("hw cursor off: page %u at %llx", i, (unsigned long long)pa); return false; }
-            fCurPte[i] = pa | 1 | (1ull << 53);
+            fCurPte[i] = pa | 1 | (isMtl() ? (1ull << 53) : 0);
         }
         bzero(fCurKva, bytes); __asm__ __volatile__("sfence" ::: "memory");
         fCurLock = IOSimpleLockAlloc();
         fCurReady = fCurLock != nullptr;
-        XIFBLOG("hw cursor ready: %ux%u ARGB at GGTT %08x, firmware framebuffer %08x-%llx", XIFB_CUR_DIM, XIFB_CUR_DIM,
-                XIFB_CUR_GGTT, surf, (unsigned long long)fbEnd);
+        XIFBLOG("hw cursor ready: %ux%u ARGB at GGTT %08x, firmware framebuffer %08x-%llx, DBUF %u-%u", XIFB_CUR_DIM,
+                XIFB_CUR_DIM, XIFB_CUR_GGTT, surf, (unsigned long long)fbEnd, fDdbStart, fDdbLast);
         return fCurReady;
     }
-    // the GOP gave plane 1 all 2048 DBUF blocks; the cursor takes the last 32 (i915's single-pipe cursor share)
+    // the cursor takes the last 32 blocks of plane 1's allocation (i915's single-pipe cursor share)
     void curDdb() {
         if (fCurDdb) return;
-        wr(XIFB_P1_BUF, 0x07df0000u); wr(XIFB_P1_SURF, rd(XIFB_P1_SURF)); waitFrame(); waitFrame();
-        wr(XIFB_CUR_BUF, 0x07ff07e0u);
+        wr(XIFB_P1_BUF, ((fDdbLast - 32u) << 16) | fDdbStart); wr(XIFB_P1_SURF, rd(XIFB_P1_SURF)); waitFrame(); waitFrame();
+        wr(XIFB_CUR_BUF, (fDdbLast << 16) | (fDdbLast - 31u));
         wr(XIFB_CUR_WM0, (1u << 31) | (3u << 14) | 8u);
-        wr(XIFB_CUR_SAGV, (1u << 31) | (6u << 14) | 16u);
+        if (!isDisplay12()) wr(XIFB_CUR_SAGV, (1u << 31) | (6u << 14) | 16u);
         fCurDdb = true;
     }
     void curRegs(SInt32 x, SInt32 y, bool on) {
@@ -251,9 +303,57 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         wr(XIFB_CUR_BASE, XIFB_CUR_GGTT);                // arms CTL, POS, WM and BUF_CFG
     }
     SInt32 fCurX = 0, fCurY = 0; bool fCurVis = false, fCurImg = false;
+    uint32_t fBlPeriod = 0;                          // 0: no backlight control, the display stays an external one
+    uint32_t fT[NVK5_TIMING_WORDS] = {};             // the panel's detailed timing from its EDID
+    bool fTimingOk = false;
+    struct Vbl { IOFBInterruptProc proc; OSObject *target; void *ref; volatile bool on; };
+    Vbl fVbl[XIFB_VBL_SLOTS] = {};
+    IOService *fXe = nullptr;
+    const OSSymbol *fXeVblank = nullptr;
+    IOLock *fVblLock = nullptr;          // slot changes and the on/off write they lead to, as one step
+    // the slot an interrupt reference from registerForInterruptType points at, or null for the superclass's own
+    Vbl *vblSlot(void *ref) {
+        for (auto &v : fVbl) if (ref == &v) return &v;
+        return nullptr;
+    }
+    static void vblIrq(void *me_) {
+        XeGfxIntelFramebuffer *me = (XeGfxIntelFramebuffer *)me_;
+        // XeGfx calls from its interrupt work loop; read the pointer once, a client may be unregistering
+        for (auto &v : me->fVbl) {
+            IOFBInterruptProc proc = __atomic_load_n(&v.proc, __ATOMIC_ACQUIRE);
+            if (proc && v.on) proc(v.target, v.ref);
+        }
+    }
+    // the interrupt runs while any client wants it; false until XeGfx is up. Called with fVblLock held.
+    bool vblUpdate() {
+        bool on = false;
+        for (auto &v : fVbl) on |= v.proc && v.on;
+        if (!fXe)
+            if (OSDictionary *m = serviceMatching("XeGfxResident")) { fXe = copyMatchingService(m); m->release(); }
+        if (!fXeVblank) fXeVblank = OSSymbol::withCStringNoCopy("xgVblank");
+        return fXe && fXeVblank && fXe->callPlatformFunction(fXeVblank, false, (void *)&XeGfxIntelFramebuffer::vblIrq, this,
+                                                             (void *)(uintptr_t)on, nullptr) == kIOReturnSuccess;
+    }
+    // only where it was verified (display 12) and only if the firmware left the PWM running
+    void blSetup() {
+        int off = 0;
+        if (PE_parse_boot_argn("-xeintelfbnobl", &off, sizeof off) || !fR || !isDisplay12()) return;
+        const uint32_t ctl = rd(XIFB_BL_CTL), period = rd(XIFB_BL_PERIOD);
+        if (!(ctl & (1u << 31)) || !period || period == ~0u) {
+            XIFBLOG("backlight off: PWM not as expected (ctl %08x period %u)", ctl, period);
+            return;
+        }
+        fBlPeriod = period;
+        XIFBLOG("backlight ready: PWM period %u, duty %u", period, rd(XIFB_BL_DUTY));
+    }
 public:
     IOReturn getAttribute(IOSelect attr, uintptr_t *value) override {
         if (attr == kIOHardwareCursorAttribute) { if (value) *value = fCurReady; return kIOReturnSuccess; }
+        if (fBlPeriod && attr == XIFB_ATTR_BKSV && value) {
+            uint64_t duty = rd(XIFB_BL_DUTY); if (duty > fBlPeriod) duty = fBlPeriod;
+            *value = (uintptr_t)(duty * XIFB_BL_MAX / fBlPeriod);
+            return kIOReturnSuccess;
+        }
         return IONDRVFramebuffer::getAttribute(attr, value);
     }
     IOReturn setCursorImage(void *img) override {
@@ -305,6 +405,7 @@ public:
     }
     bool start(IOService *provider) override {
         xifbGuardCount();
+        if (IOPCIDevice *d = OSDynamicCast(IOPCIDevice, provider)) fDevice = d->configRead16(kIOPCIConfigDeviceID);
         // System Profiler names the GPU from the PCI device's "model"; without it About This Mac shows a bare "Display"
         if (!provider->getProperty("model")) {
             IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
@@ -337,13 +438,26 @@ public:
                                 fEdid[10], fEdid[21] * 10, fEdid[22] * 10);
                     else { fEdidLen = 0; XIFBLOG("EDID: AUX A read failed, the display stays unnamed"); }
                     uint32_t meas = xifbMeasureHz();
-                    fHz16 = fEdidLen ? xifbSnapHz(fEdid, fEdidLen, meas) : meas;
+                    const uint8_t *dtd = nullptr;
+                    fHz16 = fEdidLen ? xifbSnapHz(fEdid, fEdidLen, meas, &dtd) : meas;
+                    if (dtd) {
+                        uint32_t t[NVK5_TIMING_WORDS];
+                        xifbTimingRecord(dtd, t);
+                        bcopy(t, fT, sizeof fT);
+                        int novbl = 0;
+                        fTimingOk = !PE_parse_boot_argn("-xeintelfbnovbl", &novbl, sizeof novbl) && t[NVK5_T_PCLK] != 0;
+                        if (OSData *rec = OSData::withBytes(t, sizeof t)) { setProperty("NVRMTiming", rec); rec->release(); }
+                        XIFBLOG("timing from EDID: %ux%u total %ux%u pixel clock %u", t[NVK5_T_HVIS], t[NVK5_T_VVIS],
+                                t[NVK5_T_HTOT], t[NVK5_T_VTOT], t[NVK5_T_PCLK]);
+                    }
                     XIFBLOG("refresh measured %u.%02u Hz, reported %u.%02u Hz", meas >> 16, ((meas & 0xffff) * 100) >> 16,
                             fHz16 >> 16, ((fHz16 & 0xffff) * 100) >> 16);
                     gRegs = nullptr; fMmio = m; fR = (volatile uint32_t *)m->getVirtualAddress();
                 }
         }
         if (!curSetup()) fCurReady = false;
+        blSetup();
+        if (!fVblLock) fVblLock = IOLockAlloc();
         return IONDRVFramebuffer::start(provider);
     }
     bool hasDDCConnect(IOIndex ci) override { return fEdidLen ? true : IONDRVFramebuffer::hasDDCConnect(ci); }
@@ -355,7 +469,77 @@ public:
     }
     IOReturn getAttributeForConnection(IOIndex ci, IOSelect attr, uintptr_t *value) override {
         if (fEdidLen && attr == kConnectionSupportsHLDDCSense) return kIOReturnSuccess;
-        return IONDRVFramebuffer::getAttributeForConnection(ci, attr, value);
+        // AppleBacklight passes a zeroed 128 byte block: lowest level at offset 8, highest at offset 16
+        if (fBlPeriod && attr == XIFB_ATTR_BKLT && value) { value[1] = 0; value[2] = XIFB_BL_MAX; return kIOReturnSuccess; }
+        IOReturn r = IONDRVFramebuffer::getAttributeForConnection(ci, attr, value);
+        if (fBlPeriod && attr == kConnectionFlags && value) {
+            if (r != kIOReturnSuccess) *value = 0;
+            *value |= kIOConnectionBuiltIn;
+            return kIOReturnSuccess;
+        }
+        return r;
+    }
+    IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **iref) override {
+        if (type == kIOFBVBLInterruptType && fTimingOk && fVblLock && proc && iref) {
+            IOReturn r = kIOReturnNoResources;
+            IOLockLock(fVblLock);
+            for (auto &v : fVbl) {
+                if (v.proc) continue;
+                v.target = target; v.ref = ref; v.on = true;
+                __atomic_store_n(&v.proc, proc, __ATOMIC_RELEASE);
+                if (vblUpdate()) { *iref = &v; r = kIOReturnSuccess; }
+                else { v.proc = nullptr; r = kIOReturnNotReady; }
+                break;
+            }
+            IOLockUnlock(fVblLock);
+            XIFBLOG("vblank interrupt registration: 0x%x", r);
+            return r;
+        }
+        return IONDRVFramebuffer::registerForInterruptType(type, proc, target, ref, iref);
+    }
+    IOReturn unregisterInterrupt(void *iref) override {
+        if (Vbl *v = vblSlot(iref)) {
+            IOLockLock(fVblLock); v->on = false; v->proc = nullptr; vblUpdate(); IOLockUnlock(fVblLock);
+            return kIOReturnSuccess;
+        }
+        return IONDRVFramebuffer::unregisterInterrupt(iref);
+    }
+    IOReturn setInterruptState(void *iref, UInt32 state) override {
+        if (Vbl *v = vblSlot(iref)) {
+            IOLockLock(fVblLock); v->on = state == kEnabledInterruptState; vblUpdate(); IOLockUnlock(fVblLock);
+            return kIOReturnSuccess;
+        }
+        return IONDRVFramebuffer::setInterruptState(iref, state);
+    }
+    // IOGraphics computes the exact frame period from this; the boot NDRV has no timing to give
+    IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
+        IOReturn r = IONDRVFramebuffer::getTimingInfoForDisplayMode(mode, info);
+        if (!info || !fTimingOk || (r == kIOReturnSuccess && (info->flags & kIODetailedTimingValid))) return r;
+        if (r != kIOReturnSuccess) info->appleTimingID = kIOTimingIDInvalid;
+        IODetailedTimingInformationV2 &d = info->detailedInfo.v2;
+        bzero(&d, sizeof d);
+        d.pixelClock = d.minPixelClock = d.maxPixelClock = fT[NVK5_T_PCLK];
+        d.horizontalActive = fT[NVK5_T_HVIS]; d.horizontalBlanking = fT[NVK5_T_HTOT] - fT[NVK5_T_HVIS];
+        d.horizontalSyncOffset = fT[NVK5_T_HSS] - fT[NVK5_T_HVIS]; d.horizontalSyncPulseWidth = fT[NVK5_T_HSE] - fT[NVK5_T_HSS];
+        d.verticalActive = fT[NVK5_T_VVIS]; d.verticalBlanking = fT[NVK5_T_VTOT] - fT[NVK5_T_VVIS];
+        d.verticalSyncOffset = fT[NVK5_T_VSS] - fT[NVK5_T_VVIS]; d.verticalSyncPulseWidth = fT[NVK5_T_VSE] - fT[NVK5_T_VSS];
+        d.horizontalSyncConfig = fT[NVK5_T_HSYNCPOS] ? kIOSyncPositivePolarity : 0;
+        d.verticalSyncConfig = fT[NVK5_T_VSYNCPOS] ? kIOSyncPositivePolarity : 0;
+        info->flags = kIODetailedTimingValid;
+        return kIOReturnSuccess;
+    }
+    IOReturn setAttributeForConnection(IOIndex ci, IOSelect attr, uintptr_t value) override {
+        if (fBlPeriod && attr == XIFB_ATTR_BKLT) {
+            const uint64_t level = value > XIFB_BL_MAX ? XIFB_BL_MAX : value;
+            wr(XIFB_BL_DUTY, (uint32_t)(level * fBlPeriod / XIFB_BL_MAX));
+            return kIOReturnSuccess;
+        }
+        return IONDRVFramebuffer::setAttributeForConnection(ci, attr, value);
+    }
+    IOReturn getAppleSense(IOIndex ci, UInt32 *sense, UInt32 *primary, UInt32 *extended, UInt32 *displayType) override {
+        IOReturn r = IONDRVFramebuffer::getAppleSense(ci, sense, primary, extended, displayType);
+        if (fBlPeriod && displayType && !primary && !extended) { *displayType = kPanelTFTConnect; return kIOReturnSuccess; }
+        return r;
     }
     // the panel's size and refresh, and ValidForHiRes so the 2x sizes reach Displays settings (I-059 on NVRMFB)
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
