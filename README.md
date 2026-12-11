@@ -1,6 +1,8 @@
 # XeGfx on the Dell G15 5530 (Intel 8086:a78b)
 
-A snapshot of where my work on [WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (Linux i915 inside XNU, Metal through Mesa ANV) stands on this machine, packaged so that someone with the same laptop can run it. The driver itself is watchthelight's work; this adds the fixes needed to get a desktop on Raptor Lake-HX.
+Experimental Intel Xe graphics on macOS: [WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (Linux i915 inside XNU, Metal through Mesa ANV) with the fixes needed to get a desktop on Raptor Lake-HX, packaged to be installed. The driver itself is watchthelight's work.
+
+**Testers and contributors are welcome.** Try it, [open an issue](../../issues/new/choose) with your result, or send a pull request: see [CONTRIBUTING.md](CONTRIBUTING.md). The installer accepts only GPU `8086:a78b`; if you have a close one (`a788`, `a7a0`, `4688`), open an issue.
 
 **This is an experiment, one day old, tested on exactly one machine. It can panic or leave you with a black screen. Have a bootable rescue USB and a backup.**
 
@@ -34,7 +36,7 @@ Known problems:
 - Submission stalls: Mesa reused a GPU address while the old buffer was still busy, so i915 waited about 25 ms per eviction. Submission went from 8.8 ms to 0.6 ms.
 - Plugin: lock contention in the compositor, self-sampling render targets, black blocks at texture barriers, read-only userptr.
 
-Full diffs are in [`patches/`](patches/): WTLIntelGfx on `137618a`, Mesa on `bffd919`, libdrm on `b97cbde`.
+The driver source is in the [`source`](../../tree/source) branch. Full diffs are in [`patches/`](patches/): WTLIntelGfx on `137618a`, Mesa on `bffd919`, libdrm on `b97cbde`.
 
 ## Install
 

@@ -1,0 +1,14 @@
+name: Bug
+description: Something is broken once the driver is running
+body:
+  - type: input
+    id: hardware
+    attributes: {label: GPU PCI ID and macOS build, placeholder: "8086:a78b, 25G342"}
+    validations: {required: true}
+  - type: textarea
+    id: bug
+    attributes: {label: What is wrong and how to reproduce it}
+    validations: {required: true}
+  - type: textarea
+    id: logs
+    attributes: {label: Logs, description: "Remove serial numbers, UUIDs, MAC addresses and user names.", render: text}

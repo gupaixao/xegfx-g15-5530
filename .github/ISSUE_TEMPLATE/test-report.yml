@@ -1,0 +1,25 @@
+name: Test report
+description: You tried it, successfully or not
+title: "[Test] <laptop model>, 8086:<id>: "
+body:
+  - type: input
+    id: hardware
+    attributes: {label: Laptop model, CPU and GPU PCI ID, placeholder: "Dell G15 5530, i5-13450HX, 8086:a78b"}
+    validations: {required: true}
+  - type: input
+    id: macos
+    attributes: {label: macOS version and build, placeholder: "26.7.3 (25G342)"}
+    validations: {required: true}
+  - type: dropdown
+    id: result
+    attributes:
+      label: How far did it get?
+      options: [Accelerated desktop, Boots without acceleration (it restored itself), Black screen, Kernel panic, Installer failed]
+    validations: {required: true}
+  - type: textarea
+    id: details
+    attributes: {label: What happened, description: What you did, what you saw, what works and what does not}
+    validations: {required: true}
+  - type: textarea
+    id: logs
+    attributes: {label: Logs, description: "See CONTRIBUTING.md. Remove serial numbers, UUIDs, MAC addresses and user names.", render: text}
